@@ -11,12 +11,14 @@ mod isotp;
 mod uds_diag;
 mod uds_security;
 mod wideband;
+mod zf8;
 
 pub use bench::RusefiBenchPlugin;
 pub use gdi::RusefiGdiPlugin;
 pub use uds_diag::UdsDiagPlugin;
 pub use uds_security::UdsSecurityPlugin;
 pub use wideband::RusefiWidebandPlugin;
+pub use zf8::Zf8Plugin;
 
 use imgui::Ui;
 use std::collections::HashMap;
@@ -82,6 +84,7 @@ impl PluginRegistry {
         registry.register(Box::new(UdsSecurityPlugin::new()));
         registry.register(Box::new(UdsDiagPlugin::new()));
         registry.register(Box::new(RusefiWidebandPlugin::new()));
+        registry.register(Box::new(Zf8Plugin::new()));
         registry
     }
 
