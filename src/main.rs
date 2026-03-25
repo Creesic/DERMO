@@ -7,14 +7,14 @@ extern "system" {
 
 use dermo::core::{CanMessage, DbcFile};
 use dermo::decode::SignalDecoder;
-use dermo::playback::PlaybackEngine;
+use dermo::playback::{messages_in_time_window, PlaybackEngine};
 use dermo::hardware::CanManagerCollection;
 use dermo::hardware::can_manager::ManagerMessage;
 use dermo::hardware::can_interface::InterfaceType;
 use dermo::plugins::{PluginContext, PluginRegistry};
 use dermo::mcp::{McpAppContext, McpAppContextHandle};
 use dermo::savestate::Savestate;
-use dermo::ui::{MessageListWindow, FileDialogs, MultiSignalGraph, HardwareManagerWindow, LiveModeAction, LiveMessageWindow, MessageSenderWindow, MessageStatsWindow, PatternAnalyzerWindow, ShortcutManager, ShortcutAction, ExportDialog, AboutDialog, BitVisualizerWindow, SignalInfo, LogWindow, EmbeddedMcpPanel};
+use dermo::ui::{MessageListWindow, FileDialogs, MultiSignalGraph, HardwareManagerWindow, LiveModeAction, LiveMessageWindow, MessageSenderWindow, MessageStatsWindow, PatternAnalyzerWindow, ShortcutManager, ShortcutAction, ExportDialog, AboutDialog, BitVisualizerWindow, SignalInfo, LogWindow, EmbeddedMcpPanel, parse_signal_chart_key};
 use dermo::ui::statistics::{MessageStatistics, PatternAnalyzer};
 use chrono::{DateTime, Duration, Utc};
 use imgui::{Context, FontConfig, FontSource, Condition};
@@ -41,8 +41,12 @@ use serde::{Deserialize, Serialize};
 
 struct AppState {
     messages: Vec<CanMessage>,
+    /// Optional second recording for chart overlay (same DBC decode; alignment via charts panel).
+    messages_secondary: Vec<CanMessage>,
     playback: PlaybackEngine,
     message_list: MessageListWindow,
+    /// Secondary CAN log — History list for picking messages to chart as `~B` series.
+    message_list_secondary: MessageListWindow,
     charts: MultiSignalGraph,
     hardware_manager: HardwareManagerWindow,
     live_message_window: LiveMessageWindow,
@@ -63,8 +67,10 @@ struct AppState {
     dbc_file: DbcFile,
     signal_decoder: SignalDecoder,
     file_loaded: bool,
+    file_secondary_loaded: bool,
     dbc_loaded: bool,
     show_file_open_pending: bool,
+    show_secondary_can_open_pending: bool,
     show_cabana_folder_pending: bool,
     show_dbc_open_pending: bool,
     show_save_savestate_pending: bool,
@@ -74,6 +80,8 @@ struct AppState {
     pending_signal_loads: std::collections::HashMap<String, usize>,  // signal_name -> current message index
     // Window visibility
     show_messages: bool,
+    /// Messages (B) panel when a secondary log is loaded
+    show_messages_secondary: bool,
     show_charts: bool,
     show_hardware_manager: bool,
     show_live_messages: bool,
@@ -115,14 +123,21 @@ struct AppState {
     mcp_app_context: McpAppContextHandle,
 }
 
+/// Which recording a load operation targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadingKind {
+    Primary,
+    Secondary,
+}
+
 /// Messages for async loading
 enum LoadingUpdate {
     /// Progress(current_bytes, total_bytes) - for CSV, total_bytes is file size
-    Progress(usize, usize),
+    Progress(LoadingKind, usize, usize),
     /// Chunk of messages (streaming - UI updates immediately)
-    Chunk(Vec<CanMessage>),
+    Chunk(LoadingKind, Vec<CanMessage>),
     /// Load complete (path only - messages already sent via Chunk)
-    Complete(String),
+    Complete(LoadingKind, String),
     Error(String),
 }
 
@@ -130,6 +145,8 @@ enum LoadingUpdate {
 #[derive(Serialize, Deserialize, Default)]
 struct AppSettings {
     show_messages: bool,
+    #[serde(default = "default_show_messages_secondary")]
+    show_messages_secondary: bool,
     show_charts: bool,
     show_hardware_manager: bool,
     show_live_messages: bool,
@@ -155,6 +172,10 @@ fn default_mcp_embedded_port() -> u16 {
     8765
 }
 
+fn default_show_messages_secondary() -> bool {
+    true
+}
+
 const MAX_RECENT_FILES: usize = 10;
 
 impl AppSettings {
@@ -175,6 +196,7 @@ impl AppSettings {
         // Return default with bit visualizer enabled
         Self {
             show_messages: true,
+            show_messages_secondary: true,
             show_charts: true,
             show_bit_visualizer: true,
             ..Default::default()
@@ -200,8 +222,10 @@ impl AppState {
 
         Self {
             messages: Vec::new(),
+            messages_secondary: Vec::new(),
             playback: PlaybackEngine::new(Vec::new()),
             message_list: MessageListWindow::new(),
+            message_list_secondary: MessageListWindow::new_secondary_panel(),
             charts: MultiSignalGraph::new(),
             hardware_manager: HardwareManagerWindow::new(),
             live_message_window: LiveMessageWindow::new(),
@@ -221,8 +245,10 @@ impl AppState {
             dbc_file: DbcFile::new(),
             signal_decoder: SignalDecoder::new(),
             file_loaded: false,
+            file_secondary_loaded: false,
             dbc_loaded: false,
             show_file_open_pending: false,
+            show_secondary_can_open_pending: false,
             show_cabana_folder_pending: false,
             show_dbc_open_pending: false,
             show_save_savestate_pending: false,
@@ -231,6 +257,7 @@ impl AppState {
             pending_signal_loads: std::collections::HashMap::new(),
             // Window visibility from settings
             show_messages: settings.show_messages,
+            show_messages_secondary: settings.show_messages_secondary,
             show_charts: settings.show_charts,
             show_hardware_manager: settings.show_hardware_manager,
             show_live_messages: settings.show_live_messages,
@@ -294,6 +321,7 @@ impl AppState {
     fn save_settings(&self) {
         let settings = AppSettings {
             show_messages: self.show_messages,
+            show_messages_secondary: self.show_messages_secondary,
             show_charts: self.show_charts,
             show_hardware_manager: self.show_hardware_manager,
             show_live_messages: self.show_live_messages,
@@ -343,13 +371,18 @@ impl AppState {
     fn load_file(&mut self, path: &str) {
         // Clear previous state before streaming load
         self.messages.clear();
+        self.messages_secondary.clear();
         self.playback = PlaybackEngine::new(Vec::new());
         self.message_list.set_messages(Vec::new());
+        self.message_list_secondary.clear();
         self.file_loaded = false;
+        self.file_secondary_loaded = false;
         self.sync_mcp_app_context();
         self.pending_signal_loads.clear();
         self.charts.clear_data();
         self.charts.clear_time_range();
+        self.charts.clear_secondary_series();
+        self.charts.set_secondary_log_loaded(false);
         self.message_stats.clear();
         self.pattern_analyzer.clear();
 
@@ -368,17 +401,63 @@ impl AppState {
             let tx_chunk = tx_inner.clone();
             let tx_progress = tx_inner.clone();
             let tx_complete = tx_inner.clone();
+            let kind = LoadingKind::Primary;
 
             let chunk_cb: dermo::input::ChunkCallback = Box::new(move |msgs| {
-                let _ = tx_chunk.send(LoadingUpdate::Chunk(msgs));
+                let _ = tx_chunk.send(LoadingUpdate::Chunk(kind, msgs));
             });
             let progress_cb: Option<dermo::input::ProgressCallback> = Some(Box::new(move |current, total| {
-                let _ = tx_progress.send(LoadingUpdate::Progress(current, total));
+                let _ = tx_progress.send(LoadingUpdate::Progress(kind, current, total));
             }));
 
             match dermo::input::load_file_streaming(&path, chunk_cb, progress_cb) {
                 Ok(()) => {
-                    let _ = tx_complete.send(LoadingUpdate::Complete(path));
+                    let _ = tx_complete.send(LoadingUpdate::Complete(kind, path));
+                }
+                Err(e) => {
+                    let _ = tx_complete.send(LoadingUpdate::Error(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn load_secondary_file(&mut self, path: &str) {
+        if self.loading {
+            self.status_message = Some("Finish the current file load before loading a secondary log.".to_string());
+            return;
+        }
+        self.messages_secondary.clear();
+        self.message_list_secondary.clear();
+        self.file_secondary_loaded = false;
+        self.charts.clear_secondary_series();
+        self.pending_signal_loads.retain(|k, _| !k.ends_with("~B"));
+
+        self.loading = true;
+        self.loading_progress = 0.0;
+        self.loading_total = 0;
+        self.status_message = Some(format!("Loading secondary {}...", path));
+
+        let path = path.to_string();
+        let (tx, rx) = channel();
+        self.loading_receiver = Some(rx);
+
+        std::thread::spawn(move || {
+            let tx_inner = std::sync::Arc::new(tx);
+            let tx_chunk = tx_inner.clone();
+            let tx_progress = tx_inner.clone();
+            let tx_complete = tx_inner.clone();
+            let kind = LoadingKind::Secondary;
+
+            let chunk_cb: dermo::input::ChunkCallback = Box::new(move |msgs| {
+                let _ = tx_chunk.send(LoadingUpdate::Chunk(kind, msgs));
+            });
+            let progress_cb: Option<dermo::input::ProgressCallback> = Some(Box::new(move |current, total| {
+                let _ = tx_progress.send(LoadingUpdate::Progress(kind, current, total));
+            }));
+
+            match dermo::input::load_file_streaming(&path, chunk_cb, progress_cb) {
+                Ok(()) => {
+                    let _ = tx_complete.send(LoadingUpdate::Complete(kind, path));
                 }
                 Err(e) => {
                     let _ = tx_complete.send(LoadingUpdate::Error(e.to_string()));
@@ -389,13 +468,18 @@ impl AppState {
 
     fn load_cabana_folder(&mut self, folder_path: &str) {
         self.messages.clear();
+        self.messages_secondary.clear();
         self.playback = PlaybackEngine::new(Vec::new());
         self.message_list.set_messages(Vec::new());
+        self.message_list_secondary.clear();
         self.file_loaded = false;
+        self.file_secondary_loaded = false;
         self.sync_mcp_app_context();
         self.pending_signal_loads.clear();
         self.charts.clear_data();
         self.charts.clear_time_range();
+        self.charts.clear_secondary_series();
+        self.charts.set_secondary_log_loaded(false);
         self.message_stats.clear();
         self.pattern_analyzer.clear();
 
@@ -411,11 +495,12 @@ impl AppState {
         std::thread::spawn(move || {
             let tx_chunk = tx.clone();
             let tx_complete = tx.clone();
+            let kind = LoadingKind::Primary;
 
             match dermo::input::load_cabana_session(&folder_path) {
                 Ok(msgs) => {
-                    let _ = tx_chunk.send(LoadingUpdate::Chunk(msgs));
-                    let _ = tx_complete.send(LoadingUpdate::Complete(folder_path));
+                    let _ = tx_chunk.send(LoadingUpdate::Chunk(kind, msgs));
+                    let _ = tx_complete.send(LoadingUpdate::Complete(kind, folder_path));
                 }
                 Err(e) => {
                     let _ = tx_complete.send(LoadingUpdate::Error(e.to_string()));
@@ -438,7 +523,7 @@ impl AppState {
 
         while let Ok(update) = receiver.try_recv() {
             match update {
-                LoadingUpdate::Progress(current, total) => {
+                LoadingUpdate::Progress(kind, current, total) => {
                     self.loading_progress = if total > 0 {
                         (current as f32 / total as f32) * 100.0
                     } else {
@@ -447,18 +532,24 @@ impl AppState {
                     self.loading_total = total;
                     let mb_current = current as f32 / 1_000_000.0;
                     let mb_total = total as f32 / 1_000_000.0;
+                    let prefix = match kind {
+                        LoadingKind::Primary => "Loading",
+                        LoadingKind::Secondary => "Loading secondary",
+                    };
                     self.status_message = Some(format!(
-                        "Loading... {:.0}% ({:.1}/{:.1} MB)",
-                        self.loading_progress, mb_current, mb_total
+                        "{}... {:.0}% ({:.1}/{:.1} MB)",
+                        prefix, self.loading_progress, mb_current, mb_total
                     ));
                 }
-                LoadingUpdate::Chunk(msgs) => {
-                    self.apply_chunk(&msgs);
+                LoadingUpdate::Chunk(kind, msgs) => {
+                    self.apply_chunk(kind, &msgs);
                 }
-                LoadingUpdate::Complete(path) => {
-                    self.finish_streaming_load(&path);
-                    if let Some(savestate) = self.pending_savestate.take() {
-                        self.apply_savestate(&savestate);
+                LoadingUpdate::Complete(kind, path) => {
+                    self.finish_streaming_load(kind, &path);
+                    if kind == LoadingKind::Primary {
+                        if let Some(savestate) = self.pending_savestate.take() {
+                            self.apply_savestate(&savestate);
+                        }
                     }
                     self.loading = false;
                     done = true;
@@ -483,50 +574,88 @@ impl AppState {
     }
 
     /// Apply a chunk of messages from streaming load - UI updates immediately
-    fn apply_chunk(&mut self, msgs: &[CanMessage]) {
-        let is_first = self.messages.is_empty();
+    fn apply_chunk(&mut self, kind: LoadingKind, msgs: &[CanMessage]) {
+        match kind {
+            LoadingKind::Primary => {
+                let is_first = self.messages.is_empty();
 
-        self.messages.extend_from_slice(msgs);
-        self.playback.append_messages(msgs);
-        self.message_list.append_messages(msgs);
+                self.messages.extend_from_slice(msgs);
+                self.playback.append_messages(msgs);
+                self.message_list.append_messages(msgs);
 
-        if is_first {
-            self.file_loaded = true;
-            self.initial_data_populated = false;
-            if let (Some(first), Some(last)) = (msgs.first(), msgs.last()) {
-                self.charts.set_data_time_range(first.timestamp, last.timestamp);
+                if is_first {
+                    self.file_loaded = true;
+                    self.initial_data_populated = false;
+                    if let (Some(first), Some(last)) = (msgs.first(), msgs.last()) {
+                        self.charts.set_data_time_range(first.timestamp, last.timestamp);
+                    }
+                    self.charts.clear_data();
+                    if self.dbc_loaded {
+                        for key in self.charts.charted_signals() {
+                            self.pending_signal_loads.insert(key.to_string(), 0);
+                        }
+                    }
+                } else if let (Some(first), Some(last)) = (self.messages.first(), self.messages.last()) {
+                    self.charts.set_data_time_range(first.timestamp, last.timestamp);
+                }
+                self.sync_mcp_app_context();
             }
-            self.charts.clear_data();
-            if self.dbc_loaded {
-                for key in self.charts.charted_signals() {
-                    self.pending_signal_loads.insert(key.to_string(), 0);
+            LoadingKind::Secondary => {
+                let is_first = self.messages_secondary.is_empty();
+                self.messages_secondary.extend_from_slice(msgs);
+                self.message_list_secondary.append_messages(msgs);
+                if is_first {
+                    self.file_secondary_loaded = true;
+                    self.charts.set_secondary_log_loaded(true);
+                    self.charts.clear_secondary_data_only();
+                    if self.dbc_loaded {
+                        for key in self.charts.charted_signals() {
+                            if key.ends_with("~B") {
+                                self.pending_signal_loads.insert(key.to_string(), 0);
+                            }
+                        }
+                    }
                 }
             }
-        } else if let (Some(first), Some(last)) = (self.messages.first(), self.messages.last()) {
-            self.charts.set_data_time_range(first.timestamp, last.timestamp);
         }
-        self.sync_mcp_app_context();
     }
 
     /// Finish streaming load (all chunks received)
-    fn finish_streaming_load(&mut self, path: &str) {
+    fn finish_streaming_load(&mut self, kind: LoadingKind, path: &str) {
         self.add_recent_can_file(path);
-        let msg_count = self.messages.len();
+        match kind {
+            LoadingKind::Primary => {
+                let msg_count = self.messages.len();
 
-        let messages = self.messages.clone();
-        let (tx, rx) = channel();
-        self.analysis_receiver = Some(rx);
-        std::thread::spawn(move || {
-            let mut stats = MessageStatistics::new();
-            stats.analyze(&messages);
-            let mut analyzer = PatternAnalyzer::new();
-            analyzer.analyze(&messages);
-            let _ = tx.send((stats, analyzer));
-        });
+                let messages = self.messages.clone();
+                let (tx, rx) = channel();
+                self.analysis_receiver = Some(rx);
+                std::thread::spawn(move || {
+                    let mut stats = MessageStatistics::new();
+                    stats.analyze(&messages);
+                    let mut analyzer = PatternAnalyzer::new();
+                    analyzer.analyze(&messages);
+                    let _ = tx.send((stats, analyzer));
+                });
 
-        self.status_message = Some(format!("Loaded {} messages", msg_count));
-        info!("Loaded {} messages", msg_count);
-        self.sync_mcp_app_context();
+                self.status_message = Some(format!("Loaded {} messages", msg_count));
+                info!("Loaded {} messages", msg_count);
+                self.sync_mcp_app_context();
+            }
+            LoadingKind::Secondary => {
+                let msg_count = self.messages_secondary.len();
+                self.charts.set_secondary_log_loaded(true);
+                self.status_message = Some(format!(
+                    "Secondary log: {} messages (use chart +B to plot; adjust Offset B to align)",
+                    msg_count
+                ));
+                info!("Loaded {} secondary messages", msg_count);
+                // Refresh Messages (B) Live rows (same as after a timeline scrub) when primary is paused
+                if self.file_loaded {
+                    self.seek_triggered_ui_update = true;
+                }
+            }
+        }
     }
 
     /// Process background analysis results (stats + pattern analyzer)
@@ -587,14 +716,19 @@ impl AppState {
     /// Unload the currently loaded file
     fn unload_file(&mut self) {
         self.messages.clear();
+        self.messages_secondary.clear();
         self.playback = PlaybackEngine::new(Vec::new());
         self.message_list.set_messages(Vec::new());
+        self.message_list_secondary.clear();
         self.file_loaded = false;
+        self.file_secondary_loaded = false;
         self.initial_data_populated = false;
 
         // Clear chart data and timeline
         self.charts.clear_data();
         self.charts.clear_time_range();
+        self.charts.clear_secondary_series();
+        self.charts.set_secondary_log_loaded(false);
 
         // Clear message stats and pattern analyzer
         self.message_stats.clear();
@@ -602,6 +736,16 @@ impl AppState {
 
         self.status_message = Some("File unloaded".to_string());
         self.sync_mcp_app_context();
+    }
+
+    fn unload_secondary_file(&mut self) {
+        self.messages_secondary.clear();
+        self.message_list_secondary.clear();
+        self.file_secondary_loaded = false;
+        self.pending_signal_loads.retain(|k, _| !k.ends_with("~B"));
+        self.charts.clear_secondary_series();
+        self.charts.set_secondary_log_loaded(false);
+        self.status_message = Some("Secondary recording unloaded".to_string());
     }
 
     /// Pre-populate chart with all decoded signal data from loaded messages
@@ -620,36 +764,36 @@ impl AppState {
                 }
             }
         }
+        if self.file_secondary_loaded {
+            for msg in &self.messages_secondary {
+                let signals = self.signal_decoder.decode_message(&msg);
+                for signal in &signals {
+                    let key = format!("{}@bus{}~B", signal.name, msg.bus);
+                    if charted.contains(&key) {
+                        self.charts.add_point(&key, signal.physical_value, msg.timestamp);
+                    }
+                }
+            }
+        }
     }
 
-    /// Populate chart data for a specific signal (bus-aware key: "name@busN")
+    /// Populate chart data for a specific signal (bus-aware key: `name@busN` or `name@busN~B`)
     fn populate_chart_data_for_signal(&mut self, signal_key: &str) {
-        // Parse the bus-aware signal key
-        let (signal_name, bus) = if let Some(pos) = signal_key.find("@bus") {
-            (&signal_key[..pos], signal_key[pos + 4..].parse::<u8>().unwrap_or(0))
-        } else {
-            (signal_key, 0)
+        let Some((_signal_name, _bus, from_secondary)) = parse_signal_chart_key(signal_key) else {
+            return;
         };
-
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/can-viz-chart-debug.txt")
-            .ok();
-        if let Some(ref mut f) = f {
-            let _ = writeln!(f, "populate_chart_data_for_signal: key={}, name={}, bus={}", signal_key, signal_name, bus);
-            let _ = writeln!(f, "  file_loaded: {}, dbc_loaded: {}", self.file_loaded, self.dbc_loaded);
+        if !self.dbc_loaded {
+            return;
         }
-
-        if !self.file_loaded || !self.dbc_loaded {
-            if let Some(ref mut f) = f { let _ = writeln!(f, "  returning early - files not loaded"); }
+        if from_secondary {
+            if !self.file_secondary_loaded {
+                return;
+            }
+        } else if !self.file_loaded {
             return;
         }
 
-        // Start incremental loading - begin at message index 0
         self.pending_signal_loads.insert(signal_key.to_string(), 0);
-        if let Some(ref mut f) = f { let _ = writeln!(f, "  started incremental loading for {}", signal_key); }
     }
 
     // Process a batch of pending signal data loading (call this each frame)
@@ -659,18 +803,22 @@ impl AppState {
         let mut completed = Vec::new();
 
         for (signal_key, start_idx) in self.pending_signal_loads.iter_mut() {
-            // Parse the bus-aware signal key
-            let (signal_name, bus) = if let Some(pos) = signal_key.find("@bus") {
-                (&signal_key[..pos], signal_key[pos + 4..].parse::<u8>().unwrap_or(0))
-            } else {
-                (signal_key.as_str(), 0)
+            let Some((signal_name, bus, from_secondary)) = parse_signal_chart_key(signal_key) else {
+                continue;
             };
+            let msgs: &[CanMessage] = if from_secondary {
+                &self.messages_secondary
+            } else {
+                &self.messages
+            };
+            if msgs.is_empty() {
+                continue;
+            }
 
-            let end_idx = (*start_idx + BATCH_SIZE).min(self.messages.len());
+            let end_idx = (*start_idx + BATCH_SIZE).min(msgs.len());
 
             for msg_idx in *start_idx..end_idx {
-                if let Some(msg) = self.messages.get(msg_idx) {
-                    // Only add data from messages on the correct bus
+                if let Some(msg) = msgs.get(msg_idx) {
                     if msg.bus == bus {
                         let signals = self.signal_decoder.decode_message(&msg);
                         for signal in &signals {
@@ -684,7 +832,7 @@ impl AppState {
 
             *start_idx = end_idx;
 
-            if end_idx >= self.messages.len() {
+            if end_idx >= msgs.len() {
                 completed.push(signal_key.clone());
             }
         }
@@ -702,6 +850,7 @@ impl AppState {
                 self.signal_decoder.set_dbc(dbc.clone());
                 self.dbc_file = dbc.clone();
                 self.message_list.set_dbc(dbc.clone());
+                self.message_list_secondary.set_dbc(dbc.clone());
                 self.dbc_loaded = true;
 
                 // Populate available signals for charts
@@ -719,8 +868,8 @@ impl AppState {
                 }
                 self.charts.set_available_signals(signals);
 
-                // Pre-populate chart with all data if log file is already loaded
-                if self.file_loaded {
+                // Pre-populate chart with all data if log file(s) already loaded
+                if self.file_loaded || self.file_secondary_loaded {
                     self.populate_chart_data();
                 }
 
@@ -742,6 +891,13 @@ impl AppState {
                 self.load_file(path.to_str().unwrap_or(""));
             }
             self.show_file_open_pending = false;
+        }
+
+        if self.show_secondary_can_open_pending {
+            if let Some(path) = FileDialogs::open_can_file() {
+                self.load_secondary_file(path.to_str().unwrap_or(""));
+            }
+            self.show_secondary_can_open_pending = false;
         }
 
         if self.show_cabana_folder_pending {
@@ -944,7 +1100,7 @@ impl AppState {
             self.seek_triggered_ui_update = false;
         }
 
-        if let Some(_current_time) = self.playback.current_time() {
+        if let Some(current_time) = self.playback.current_time() {
             let window_msgs = self.playback.get_window(
                 chrono::Duration::milliseconds(100),
                 chrono::Duration::seconds(0),
@@ -953,6 +1109,45 @@ impl AppState {
             // Update message list (live mode)
             for msg in window_msgs {
                 self.message_list.update_message(msg);
+            }
+
+            // Secondary log: map primary playhead to secondary raw time.
+            //
+            // `current_time - align` only works when both CSVs share the same absolute clock. Most dual logs
+            // use different session times; we use **relative** sync: same offset from each file's first
+            // timestamp (parallel playback). Chart "Offset B" still shifts how B is drawn on the chart;
+            // the list follows the same logical moment in recording B as in A.
+            if self.file_secondary_loaded && !self.messages_secondary.is_empty() {
+                let secondary_center = match (
+                    self.messages.first(),
+                    self.messages_secondary.first(),
+                    self.messages_secondary.last(),
+                ) {
+                    (Some(pm), Some(sm0), Some(sm_last)) => {
+                        let mut t = sm0.timestamp + (current_time - pm.timestamp);
+                        if t < sm0.timestamp {
+                            t = sm0.timestamp;
+                        }
+                        if t > sm_last.timestamp {
+                            t = sm_last.timestamp;
+                        }
+                        t
+                    }
+                    _ => {
+                        let align_ms = (self.charts.secondary_alignment_offset_secs * 1000.0).round() as i64;
+                        current_time - chrono::Duration::milliseconds(align_ms)
+                    }
+                };
+                // Slightly wider than primary (100ms) — sparse buses can have no frames in 100ms on B
+                let secondary_window = messages_in_time_window(
+                    &self.messages_secondary,
+                    secondary_center,
+                    chrono::Duration::milliseconds(250),
+                    chrono::Duration::seconds(0),
+                );
+                for msg in secondary_window {
+                    self.message_list_secondary.update_message(msg);
+                }
             }
         }
 
@@ -1381,6 +1576,14 @@ fn main() {
                         if ui.menu_item("Open CAN Log...") {
                             state.show_file_open_pending = true;
                         }
+                        if ui.menu_item("Open Secondary CAN Log...") {
+                            state.show_secondary_can_open_pending = true;
+                        }
+                        if state.file_secondary_loaded {
+                            if ui.menu_item("Unload Secondary CAN Log") {
+                                state.unload_secondary_file();
+                            }
+                        }
                         if ui.menu_item("Open Cabana Session...") {
                             state.show_cabana_folder_pending = true;
                         }
@@ -1513,6 +1716,18 @@ fn main() {
                             state.show_messages = !state.show_messages;
                         }
                         drop(_tok);
+
+                        if state.file_secondary_loaded {
+                            let _tok = if state.show_messages_secondary {
+                                Some(ui.push_style_color(imgui::StyleColor::Text, [0.0, 1.0, 0.0, 1.0]))
+                            } else {
+                                None
+                            };
+                            if ui.menu_item("Messages (B)") {
+                                state.show_messages_secondary = !state.show_messages_secondary;
+                            }
+                            drop(_tok);
+                        }
 
                         let _tok = if state.show_charts { Some(ui.push_style_color(imgui::StyleColor::Text, [0.0, 1.0, 0.0, 1.0])) } else { None };
                         if ui.menu_item("Charts") {
@@ -1647,7 +1862,24 @@ fn main() {
                 // Windows can be rearranged by dragging their tabs/bars
 
                 if state.show_messages {
-                    state.message_list.render(&ui, &mut state.show_messages, state.playback.is_playing());
+                    state.message_list.render(
+                        &ui,
+                        "Messages",
+                        &mut state.show_messages,
+                        state.playback.is_playing(),
+                        state
+                            .file_secondary_loaded
+                            .then_some(&mut state.message_list_secondary),
+                    );
+                }
+                if state.file_secondary_loaded && state.show_messages_secondary {
+                    state.message_list_secondary.render(
+                        &ui,
+                        "Messages (B)",
+                        &mut state.show_messages_secondary,
+                        state.playback.is_playing(),
+                        Some(&mut state.message_list),
+                    );
                 }
 
                 // Process incremental chart data loading (runs even when charts window is hidden)
@@ -1660,6 +1892,7 @@ fn main() {
                         .position([400.0, 30.0], Condition::FirstUseEver)
                         .opened(&mut state.show_charts)
                         .build(|| {
+                            state.charts.set_secondary_log_loaded(state.file_secondary_loaded);
                             state.charts.render(ui, current_time, state.playback.is_playing());
                         });
 
@@ -2011,17 +2244,31 @@ fn main() {
 
                 // Bit Visualizer window - update with message data
                 if state.show_bit_visualizer {
-                    // Selection: set focused quadrant when user selects from message list
-                    if let Some(selected_msg) = state.message_list.selected_message() {
-                        state.bit_visualizer.set_message(selected_msg.id, selected_msg.bus, &selected_msg.data);
+                    // Selection: Messages (B) takes precedence when that list has a row selected
+                    if state.file_secondary_loaded {
+                        if let Some(selected_msg) = state.message_list_secondary.selected_message() {
+                            state.bit_visualizer.set_chart_keys_for_secondary_recording(true);
+                            state
+                                .bit_visualizer
+                                .set_message(selected_msg.id, selected_msg.bus, &selected_msg.data, true);
+                        } else if let Some(selected_msg) = state.message_list.selected_message() {
+                            state.bit_visualizer.set_chart_keys_for_secondary_recording(false);
+                            state
+                                .bit_visualizer
+                                .set_message(selected_msg.id, selected_msg.bus, &selected_msg.data, false);
+                        }
+                    } else if let Some(selected_msg) = state.message_list.selected_message() {
+                        state.bit_visualizer.set_chart_keys_for_secondary_recording(false);
+                        state
+                            .bit_visualizer
+                            .set_message(selected_msg.id, selected_msg.bus, &selected_msg.data, false);
                     }
 
-                    // Playback: update ALL quadrants with latest data for their respective messages
-                    for (id, bus) in state.bit_visualizer.quadrant_messages() {
-                        if let Some(msg_state) = state.message_list.get_state(id, bus) {
-                            state.bit_visualizer.update_message_data(id, bus, &msg_state.data);
-                        }
-                    }
+                    // Playback: primary quadrants from Messages; B quadrants from Messages (B)
+                    state.bit_visualizer.update_playback_quadrant_data(
+                        &state.message_list,
+                        &state.message_list_secondary,
+                    );
 
                     // Get list of charted signals
                     let charted: Vec<String> = state.charts.get_charted_signals();
@@ -2031,21 +2278,10 @@ fn main() {
 
                     // Check for chart toggle requests
                     if let Some(signal_name) = state.bit_visualizer.take_chart_toggle_request() {
-                        use std::io::Write;
-                        let mut f = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open("/tmp/can-viz-chart-debug.txt")
-                            .ok();
-                        if let Some(ref mut f) = f {
-                            let _ = writeln!(f, "main.rs: received chart toggle request for: {}", signal_name);
-                        }
-
                         let was_charted = state.charts.has_signal(&signal_name);
-                        if let Some(ref mut f) = f { let _ = writeln!(f, "  was_charted: {}", was_charted); }
 
-                        // signal_name is now a bus-aware key from bit visualizer ("name@busN")
-                        state.charts.toggle_signal_by_name(&signal_name);
+                        // signal_name is a bus-aware key from bit visualizer ("name@busN" or "~B")
+                        state.charts.toggle_signal_by_key(&signal_name);
                         // If signal was newly added, populate its data
                         if !was_charted {
                             state.populate_chart_data_for_signal(&signal_name);

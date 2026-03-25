@@ -1,7 +1,8 @@
 [package]
 name = "dermo"
-version = "0.1.64"
+version = "0.1.71"
 edition = "2021"
+default-run = "dermo"
 description = "Data Extraction and Real-Time Message Observer"
 include = ["src/**/*", "assets/**/*", "Cargo.toml", "Cargo.lock", "default_layout.ini"]
 

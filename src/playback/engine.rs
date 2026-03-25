@@ -3,6 +3,27 @@ use crate::playback::{PlaybackConfig, PlaybackState};
 use chrono::{DateTime, Utc, Duration};
 use std::time::{Duration as StdDuration, Instant};
 
+/// Messages whose timestamps fall in `[center - before, center + after]` (same bounds as [`PlaybackEngine::get_window`]).
+pub fn messages_in_time_window(
+    messages: &[CanMessage],
+    center: DateTime<Utc>,
+    before: Duration,
+    after: Duration,
+) -> &[CanMessage] {
+    if messages.is_empty() {
+        return &[];
+    }
+    let start = center - before;
+    let end = center + after;
+    let start_idx = messages
+        .binary_search_by(|msg| msg.timestamp.cmp(&start))
+        .unwrap_or_else(|pos| pos);
+    let end_idx = messages
+        .binary_search_by(|msg| msg.timestamp.cmp(&end))
+        .unwrap_or_else(|pos| pos);
+    &messages[start_idx..end_idx]
+}
+
 /// Playback engine for CAN data
 pub struct PlaybackEngine {
     messages: Vec<CanMessage>,
@@ -221,18 +242,7 @@ impl PlaybackEngine {
     /// Get messages visible in the current time window
     pub fn get_window(&self, before: Duration, after: Duration) -> &[CanMessage] {
         if let Some(current) = self.current_time() {
-            let start = current - before;
-            let end = current + after;
-
-            let start_idx = self.messages
-                .binary_search_by(|msg| msg.timestamp.cmp(&start))
-                .unwrap_or_else(|pos| pos);
-
-            let end_idx = self.messages
-                .binary_search_by(|msg| msg.timestamp.cmp(&end))
-                .unwrap_or_else(|pos| pos);
-
-            &self.messages[start_idx..end_idx]
+            messages_in_time_window(&self.messages, current, before, after)
         } else {
             &[]
         }

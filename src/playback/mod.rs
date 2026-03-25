@@ -1,6 +1,6 @@
 pub mod engine;
 
-pub use engine::PlaybackEngine;
+pub use engine::{messages_in_time_window, PlaybackEngine};
 
 use crate::core::CanMessage;
 use chrono::{DateTime, Utc};

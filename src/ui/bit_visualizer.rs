@@ -115,6 +115,8 @@ impl QuadrantState {
 /// Window for visualizing CAN message bytes and bits in a grid format (4 quadrants)
 pub struct BitVisualizerWindow {
     quadrants: [QuadrantState; 4],
+    /// Per-quadrant: message was chosen from **Messages (B)** — do not drive from primary playback.
+    quadrant_from_secondary: [bool; 4],
     /// Which quadrant receives the next message selection from the list (0-3)
     focused_quadrant: usize,
     /// Show signal overlays
@@ -153,6 +155,8 @@ pub struct BitVisualizerWindow {
     on_toggle_chart: RefCell<Option<ToggleChartCallback>>,
     charted_signals: RefCell<Vec<String>>,
     chart_toggle_request: RefCell<Option<String>>,
+    /// When true, chart keys use `name@busN~B` (secondary recording) instead of `name@busN`.
+    chart_keys_for_secondary_recording: bool,
 }
 
 impl BitVisualizerWindow {
@@ -164,6 +168,7 @@ impl BitVisualizerWindow {
                 QuadrantState::new(),
                 QuadrantState::new(),
             ],
+            quadrant_from_secondary: [false; 4],
             focused_quadrant: 0,
             show_signals: true,
             show_create_dialog: false,
@@ -194,6 +199,20 @@ impl BitVisualizerWindow {
             on_toggle_chart: RefCell::new(None),
             charted_signals: RefCell::new(Vec::new()),
             chart_toggle_request: RefCell::new(None),
+            chart_keys_for_secondary_recording: false,
+        }
+    }
+
+    /// Set when the message selection comes from **Messages (B)** so chart toggles use `~B` keys.
+    pub fn set_chart_keys_for_secondary_recording(&mut self, secondary: bool) {
+        self.chart_keys_for_secondary_recording = secondary;
+    }
+
+    fn chart_signal_key(&self, signal_name: &str, bus: u8) -> String {
+        if self.chart_keys_for_secondary_recording {
+            format!("{}@bus{}~B", signal_name, bus)
+        } else {
+            format!("{}@bus{}", signal_name, bus)
         }
     }
 
@@ -219,7 +238,7 @@ impl BitVisualizerWindow {
 
     /// Check if a signal on the given bus is charted
     fn is_signal_charted(&self, signal_name: &str, bus: u8) -> bool {
-        let key = format!("{}@bus{}", signal_name, bus);
+        let key = self.chart_signal_key(signal_name, bus);
         self.charted_signals.borrow().contains(&key)
     }
 
@@ -230,7 +249,7 @@ impl BitVisualizerWindow {
 
     /// Request to toggle a signal on the chart
     fn request_chart_toggle(&self, signal_name: String, bus: u8) {
-        let key = format!("{}@bus{}", signal_name, bus);
+        let key = self.chart_signal_key(&signal_name, bus);
         *self.chart_toggle_request.borrow_mut() = Some(key);
     }
 
@@ -243,16 +262,44 @@ impl BitVisualizerWindow {
         }
     }
 
-    /// Set focused quadrant's message (called when user selects from message list)
-    pub fn set_message(&mut self, id: u32, bus: u8, data: &[u8]) {
-        self.quadrants[self.focused_quadrant].update_message(id, bus, data);
+    /// Set focused quadrant's message (called when user selects from a message list).
+    /// `from_secondary` is true when the selection came from **Messages (B)**.
+    pub fn set_message(&mut self, id: u32, bus: u8, data: &[u8], from_secondary: bool) {
+        let fq = self.focused_quadrant;
+        self.quadrant_from_secondary[fq] = from_secondary;
+        self.quadrants[fq].update_message(id, bus, data);
     }
 
-    /// Update data for any quadrant displaying this (id, bus) - for playback of all quadrants
+    /// Update data for any quadrant displaying this (id, bus) — primary playback only (not B-sourced quadrants).
     pub fn update_message_data(&mut self, id: u32, bus: u8, data: &[u8]) {
-        for q in &mut self.quadrants {
+        for (idx, q) in self.quadrants.iter_mut().enumerate() {
+            if self.quadrant_from_secondary[idx] {
+                continue;
+            }
             if q.selected_message_id == Some(id) && q.selected_bus == Some(bus) {
                 q.update_message(id, bus, data);
+            }
+        }
+    }
+
+    /// Refresh all quadrants from playback: primary list for A, **Messages (B)** list for B-sourced quadrants.
+    pub fn update_playback_quadrant_data(
+        &mut self,
+        primary: &super::windows::MessageListWindow,
+        secondary: &super::windows::MessageListWindow,
+    ) {
+        for (idx, q) in self.quadrants.iter_mut().enumerate() {
+            let (id, bus) = match (q.selected_message_id, q.selected_bus) {
+                (Some(id), Some(bus)) => (id, bus),
+                _ => continue,
+            };
+            let st = if self.quadrant_from_secondary[idx] {
+                secondary.get_state(id, bus)
+            } else {
+                primary.get_state(id, bus)
+            };
+            if let Some(msg_state) = st {
+                q.update_message(id, bus, &msg_state.data);
             }
         }
     }
@@ -309,7 +356,7 @@ impl BitVisualizerWindow {
     fn render_content(&mut self, ui: &Ui, dbc: &mut DbcFile) {
         ui.checkbox("Show Signal Colors", &mut self.show_signals);
         ui.same_line();
-        ui.text_colored([0.6, 0.6, 0.6, 1.0], "Click a quadrant to focus it, then select a message from the list");
+        ui.text_colored([0.6, 0.6, 0.6, 1.0], "Click a quadrant to focus it, then pick a row in Messages or Messages (B)");
         ui.separator();
 
         // 2x2 layout: each quadrant gets ~half width and half height

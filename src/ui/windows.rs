@@ -175,6 +175,16 @@ impl MessageListWindow {
         }
     }
 
+    /// Second recording panel — same defaults as [`Self::new`] (starts in **Live** so playback
+    /// shows aggregated rows, frequencies, and byte-diff colors like the primary Messages window).
+    pub fn new_secondary_panel() -> Self {
+        Self::new()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
     pub fn set_messages(&mut self, messages: Vec<CanMessage>) {
         self.messages = messages;
     }
@@ -251,17 +261,36 @@ impl MessageListWindow {
         (self.selected.map(|(id, bus, _)| (id, bus)), self.states.len(), self.messages.len())
     }
 
-    pub fn render(&mut self, ui: &Ui, is_open: &mut bool, is_playing: bool) {
-        ui.window("Messages")
+    pub fn render(
+        &mut self,
+        ui: &Ui,
+        window_title: &str,
+        is_open: &mut bool,
+        is_playing: bool,
+        clear_peer_on_select: Option<&mut MessageListWindow>,
+    ) {
+        let first_pos = if window_title.contains("(B)") {
+            [520.0f32, 30.0f32]
+        } else {
+            [10.0f32, 30.0f32]
+        };
+        ui.window(window_title)
             .size([500.0, 400.0], Condition::FirstUseEver)
-            .position([10.0, 30.0], Condition::FirstUseEver)
+            .position(first_pos, Condition::FirstUseEver)
             .opened(is_open)
             .build(|| {
-                self.render_content(ui, is_playing);
+                self.render_content(ui, window_title, is_playing, clear_peer_on_select);
             });
     }
 
-    pub fn render_content(&mut self, ui: &Ui, is_playing: bool) {
+    pub fn render_content(
+        &mut self,
+        ui: &Ui,
+        window_title: &str,
+        is_playing: bool,
+        mut clear_peer_on_select: Option<&mut MessageListWindow>,
+    ) {
+        let _win_id = ui.push_id(window_title);
         // Mode toggle
         let mut mode = if self.live_mode { 0 } else { 1 };
         if ui.radio_button("Live", &mut mode, 0) {
@@ -292,13 +321,19 @@ impl MessageListWindow {
         ui.separator();
 
         if self.live_mode {
-            self.render_live_mode(ui, is_playing);
+            self.render_live_mode(ui, is_playing, &mut clear_peer_on_select);
         } else {
-            self.render_history_mode(ui);
+            self.render_history_mode(ui, &mut clear_peer_on_select);
         }
+        drop(_win_id); // pop id stack
     }
 
-    fn render_live_mode(&mut self, ui: &Ui, is_playing: bool) {
+    fn render_live_mode(
+        &mut self,
+        ui: &Ui,
+        is_playing: bool,
+        clear_peer_on_select: &mut Option<&mut MessageListWindow>,
+    ) {
         // Header
         ui.text("ID   Bus   Dir  Name              Freq     Count   Data");
         ui.separator();
@@ -372,6 +407,9 @@ impl MessageListWindow {
                 .build();
             if clicked {
                 self.selected = Some(key);
+                if let Some(peer) = clear_peer_on_select.as_mut() {
+                    peer.clear_selection();
+                }
             }
             // Draw display text over the selectable (text is non-interactive, can change every frame)
             ui.same_line_with_spacing(0.0, 0.0);
@@ -452,7 +490,11 @@ impl MessageListWindow {
         ui.unindent();
     }
 
-    fn render_history_mode(&mut self, ui: &Ui) {
+    fn render_history_mode(
+        &mut self,
+        ui: &Ui,
+        clear_peer_on_select: &mut Option<&mut MessageListWindow>,
+    ) {
         ui.text_wrapped("History mode shows all recorded messages.");
         ui.text(format!("Total messages: {}", self.messages.len()));
 
@@ -471,8 +513,12 @@ impl MessageListWindow {
                     );
 
                     if ui.selectable(&label) {
-                        eprintln!("MessageList[History]: CLICKED id=0x{:03X}, bus={}", msg.id, msg.bus);
+                        let msg = msg.clone();
                         self.selected = Some((msg.id, msg.bus, MessageDirection::Rx));
+                        self.update_message(&msg);
+                        if let Some(peer) = clear_peer_on_select.as_mut() {
+                            peer.clear_selection();
+                        }
                     }
                 }
             }

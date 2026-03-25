@@ -1,7 +1,85 @@
-use imgui::{StyleColor, Ui, MouseButton};
+use imgui::{ColorEditFlags, Ui, MouseButton};
 use chrono::{DateTime, Utc, Duration};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
+
+// --- Secondary recording time axis (single invariant) ---
+//
+// Secondary samples store `t_raw` from the B log. We plot them on the **primary** chart time axis as:
+//     `t_axis = t_raw + align`   where `align` is `secondary_alignment_offset_secs` as [`Duration`].
+//
+// A point should appear in the visible primary window `[time_start, time_end]` iff
+//     `t_axis ∈ [time_start, time_end]`
+// iff `t_raw ∈ [time_start - align, time_end - align]`.
+//
+// So: **subtract** `align` from window edges when slicing raw `data_points`, and **add** `align` to each
+// raw timestamp when mapping to x (same relationship, not a sign mismatch).
+
+/// `t_axis = t_raw + align`. For primary series, `align` is zero.
+#[inline]
+fn raw_to_primary_axis_time(raw: DateTime<Utc>, align: Duration) -> DateTime<Utc> {
+    raw + align
+}
+
+/// Distinct series colors (RGBA). Assignment avoids reusing a color already in use.
+const SERIES_COLOR_PALETTE: &[[f32; 4]] = &[
+    [0.0, 0.75, 1.0, 1.0],
+    [1.0, 0.4, 0.4, 1.0],
+    [0.4, 1.0, 0.4, 1.0],
+    [1.0, 1.0, 0.4, 1.0],
+    [1.0, 0.4, 1.0, 1.0],
+    [0.4, 1.0, 1.0, 1.0],
+    [1.0, 0.6, 0.2, 1.0],
+    [0.6, 0.4, 1.0, 1.0],
+    [0.85, 0.85, 1.0, 1.0],
+    [0.35, 0.55, 0.95, 1.0],
+    [0.95, 0.45, 0.55, 1.0],
+    [0.5, 0.85, 0.45, 1.0],
+    [1.0, 0.75, 0.35, 1.0],
+    [0.45, 0.75, 0.85, 1.0],
+];
+
+#[inline]
+fn series_colors_close(a: [f32; 4], b: [f32; 4]) -> bool {
+    const EPS: f32 = 0.055;
+    (a[0] - b[0]).abs() < EPS && (a[1] - b[1]).abs() < EPS && (a[2] - b[2]).abs() < EPS
+}
+
+/// Golden-ratio hue steps when the fixed palette is exhausted.
+fn distinct_fallback_color(slot: usize) -> [f32; 4] {
+    let golden = 0.618033988749895_f32;
+    let h = ((slot as f32 * golden) % 1.0).max(0.0);
+    let s = 0.68_f32;
+    let v = 0.93_f32;
+    let (r, g, b) = hsv_to_rgb(h, s, v);
+    [r, g, b, 1.0]
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let i = (h * 6.0).floor();
+    let f = h * 6.0 - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    match (i as i32).rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+/// Raw-time bounds whose mapped axis times fall in `[time_start, time_end]` (inclusive on the slice logic we use elsewhere).
+#[inline]
+fn raw_time_window_matching_primary_visible_range(
+    time_start: DateTime<Utc>,
+    time_end: DateTime<Utc>,
+    align: Duration,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    (time_start - align, time_end - align)
+}
 
 /// A single data series for plotting
 #[derive(Clone)]
@@ -9,6 +87,8 @@ pub struct DataSeries {
     pub name: String,
     pub msg_id: u32,
     pub bus: u8,
+    /// When true, points come from the secondary recording; timestamps align via [`MultiSignalGraph::secondary_alignment_offset_secs`].
+    pub is_secondary: bool,
     pub data_points: Vec<(f64, DateTime<Utc>)>,
     pub color: [f32; 4],
     pub visible: bool,
@@ -16,11 +96,12 @@ pub struct DataSeries {
 }
 
 impl DataSeries {
-    pub fn new(name: String, msg_id: u32, bus: u8, color: [f32; 4]) -> Self {
+    pub fn new(name: String, msg_id: u32, bus: u8, color: [f32; 4], is_secondary: bool) -> Self {
         Self {
             name,
             msg_id,
             bus,
+            is_secondary,
             data_points: Vec::new(),
             color,
             visible: true,
@@ -67,6 +148,13 @@ impl DataSeries {
         self.data_points.last().map(|(v, _)| *v)
     }
 
+    /// Value at `primary_time` on the chart axis: looks up raw sample at `primary_time - align`
+    /// (inverse of `raw_to_primary_axis_time`).
+    pub fn get_value_at_primary_time(&self, primary_time: DateTime<Utc>, align: Duration) -> Option<f64> {
+        let raw = primary_time - align;
+        self.get_value_at_time(raw)
+    }
+
     /// Get interpolated value at a specific time. Returns None if outside data range.
     pub fn get_value_at_time(&self, t: DateTime<Utc>) -> Option<f64> {
         let idx = self.data_points.partition_point(|(_, ts)| *ts < t);
@@ -107,6 +195,23 @@ impl SignalInfo {
     pub fn key(&self) -> String {
         format!("{}@bus{}", self.name, self.bus)
     }
+
+    /// Chart key for the secondary recording (suffix `~B`).
+    pub fn key_secondary(&self) -> String {
+        format!("{}@bus{}~B", self.name, self.bus)
+    }
+}
+
+/// Parse chart series keys: `Name@busN` (primary) or `Name@busN~B` (secondary).
+pub fn parse_signal_chart_key(key: &str) -> Option<(&str, u8, bool)> {
+    let (rest, secondary) = key
+        .strip_suffix("~B")
+        .map(|s| (s, true))
+        .unwrap_or((key, false));
+    let pos = rest.find("@bus")?;
+    let name = &rest[..pos];
+    let bus = rest[pos + 4..].parse().ok()?;
+    Some((name, bus, secondary))
 }
 
 /// Timeline actions emitted by the chart widget
@@ -137,11 +242,19 @@ pub struct MultiSignalGraph {
     slider_dragging: bool,
     /// Track if timeline slider is being dragged
     timeline_dragging: bool,
+    /// Track if secondary alignment slider is being dragged
+    offset_slider_dragging: bool,
     /// Pending timeline action
     timeline_action: Option<TimelineAction>,
     /// Overall data time range (independent of charted signals)
     data_start_time: Option<DateTime<Utc>>,
     data_end_time: Option<DateTime<Utc>>,
+    /// Chart width from previous frame — used for slider bounds (chart draws correctly, we match it)
+    last_chart_width: Option<f32>,
+    /// Second CAN log is available (drives signal picker + offset row).
+    secondary_log_loaded: bool,
+    /// Seconds added to secondary timestamps when drawn on the primary time axis (alignment).
+    pub secondary_alignment_offset_secs: f32,
 }
 
 impl MultiSignalGraph {
@@ -159,9 +272,25 @@ impl MultiSignalGraph {
             seek_request: None,
             slider_dragging: false,
             timeline_dragging: false,
+            offset_slider_dragging: false,
             timeline_action: None,
             data_start_time: None,
             data_end_time: None,
+            last_chart_width: None,
+            secondary_log_loaded: false,
+            secondary_alignment_offset_secs: 0.0,
+        }
+    }
+
+    pub fn set_secondary_log_loaded(&mut self, loaded: bool) {
+        self.secondary_log_loaded = loaded;
+    }
+
+    fn secondary_align_duration(&self, is_secondary: bool) -> Duration {
+        if is_secondary {
+            Duration::milliseconds((self.secondary_alignment_offset_secs * 1000.0) as i64)
+        } else {
+            Duration::zero()
         }
     }
 
@@ -221,50 +350,45 @@ impl MultiSignalGraph {
         self.series.keys().cloned().collect()
     }
 
-    /// Toggle a signal on/off the chart by key (name@busN format)
-    pub fn toggle_signal_by_name(&mut self, key: &str) {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/can-viz-chart-debug.txt")
-            .ok();
-        if let Some(ref mut f) = f {
-            let _ = writeln!(f, "toggle_signal_by_name called with: {}", key);
-        }
-
+    /// Toggle a signal on/off the chart by key (`name@busN` or `name@busN~B`)
+    pub fn toggle_signal_by_key(&mut self, key: &str) {
         if self.series.contains_key(key) {
-            if let Some(ref mut f) = f { let _ = writeln!(f, "  signal already in series, removing"); }
             self.series.remove(key);
-        } else {
-            // Find the signal info by parsing the key to extract name and bus
-            if let Some(pos) = key.find("@bus") {
-                let name = &key[..pos];
-                let bus_str = &key[pos + 4..];
-                if let Ok(bus) = bus_str.parse::<u8>() {
-                    // Match by name only (DBC definitions are bus-agnostic)
-                    // then create a new SignalInfo with the requested bus
-                    if let Some(template) = self.available_signals.iter()
-                        .find(|s| s.name == name)
-                    {
-                        let mut info = template.clone();
-                        info.bus = bus;  // Use the bus from the request key
-                        self.add_signal(&info);
-                    }
+            self.selected_signals.remove(key);
+            self.shared_y_signals.remove(key);
+            return;
+        }
+        if let Some((name, bus, secondary)) = parse_signal_chart_key(key) {
+            if let Some(template) = self.available_signals.iter().find(|s| s.name == name) {
+                let mut info = template.clone();
+                info.bus = bus;
+                if secondary {
+                    self.add_signal_secondary(&info);
+                } else {
+                    self.add_signal(&info);
                 }
             }
         }
     }
 
-    /// Add a signal to the chart
+    /// Add a signal from the primary recording.
     pub fn add_signal(&mut self, info: &SignalInfo) {
-        let key = info.key();
+        self.add_signal_inner(info, false);
+    }
+
+    /// Add a signal from the secondary recording (overlaid with alignment offset).
+    pub fn add_signal_secondary(&mut self, info: &SignalInfo) {
+        self.add_signal_inner(info, true);
+    }
+
+    fn add_signal_inner(&mut self, info: &SignalInfo, secondary: bool) {
+        let key = if secondary { info.key_secondary() } else { info.key() };
         if self.series.contains_key(&key) {
             return;
         }
 
-        let color = self.generate_color(self.series.len());
-        let series = DataSeries::new(info.name.clone(), info.msg_id, info.bus, color);
+        let color = self.pick_unused_series_color();
+        let series = DataSeries::new(info.name.clone(), info.msg_id, info.bus, color, secondary);
         self.series.insert(key.clone(), series);
         self.selected_signals.insert(key);
     }
@@ -276,24 +400,33 @@ impl MultiSignalGraph {
         self.shared_y_signals.remove(key);
     }
 
-    /// Restore chart signals from savestate (keys like "signal@bus0")
+    /// Restore chart signals from savestate (keys like `signal@bus0` or `signal@bus0~B`)
     pub fn restore_signals(&mut self, keys: &[String]) {
         for key in keys {
             if self.series.contains_key(key) {
                 continue;
             }
-            if let Some(pos) = key.find("@bus") {
-                let name = &key[..pos];
-                let bus_str = &key[pos + 4..];
-                if let Ok(bus) = bus_str.parse::<u8>() {
-                    if let Some(template) = self.available_signals.iter().find(|s| s.name == name) {
-                        let mut info = template.clone();
-                        info.bus = bus;
+            if let Some((name, bus, secondary)) = parse_signal_chart_key(key) {
+                if let Some(template) = self.available_signals.iter().find(|s| s.name == name) {
+                    let mut info = template.clone();
+                    info.bus = bus;
+                    if secondary {
+                        self.add_signal_secondary(&info);
+                    } else {
                         self.add_signal(&info);
                     }
                 }
             }
         }
+    }
+
+    /// Remove all series that use the secondary recording (`~B` keys).
+    pub fn clear_secondary_series(&mut self) {
+        let keys: Vec<String> = self.series.keys().filter(|k| k.ends_with("~B")).cloned().collect();
+        for k in keys {
+            self.remove_signal(&k);
+        }
+        self.secondary_alignment_offset_secs = 0.0;
     }
 
     /// Add a data point to a series
@@ -310,6 +443,15 @@ impl MultiSignalGraph {
         }
     }
 
+    /// Clear only series that use the secondary recording (keep primary points).
+    pub fn clear_secondary_data_only(&mut self) {
+        for series in self.series.values_mut() {
+            if series.is_secondary {
+                series.clear();
+            }
+        }
+    }
+
     /// Clear everything including signals
     pub fn clear(&mut self) {
         self.series.clear();
@@ -317,19 +459,31 @@ impl MultiSignalGraph {
         self.shared_y_signals.clear();
     }
 
-    /// Generate a distinct color for a series based on index
-    fn generate_color(&self, index: usize) -> [f32; 4] {
-        let colors = [
-            [0.0, 0.75, 1.0, 1.0],
-            [1.0, 0.4, 0.4, 1.0],
-            [0.4, 1.0, 0.4, 1.0],
-            [1.0, 1.0, 0.4, 1.0],
-            [1.0, 0.4, 1.0, 1.0],
-            [0.4, 1.0, 1.0, 1.0],
-            [1.0, 0.6, 0.2, 1.0],
-            [0.6, 0.4, 1.0, 1.0],
-        ];
-        colors[index % colors.len()]
+    /// Pick a palette color not already used by another series (falls back to generated hue).
+    fn pick_unused_series_color(&self) -> [f32; 4] {
+        let used: Vec<[f32; 4]> = self.series.values().map(|s| s.color).collect();
+        for c in SERIES_COLOR_PALETTE {
+            if !used.iter().any(|u| series_colors_close(*u, *c)) {
+                return *c;
+            }
+        }
+        distinct_fallback_color(self.series.len().max(1))
+    }
+
+    /// Next color when the user clicks the legend swatch: cycle palette, avoiding colors used by other series.
+    fn cycle_series_swatch_color(current: [f32; 4], others: &[[f32; 4]]) -> [f32; 4] {
+        let n = SERIES_COLOR_PALETTE.len();
+        let start = SERIES_COLOR_PALETTE
+            .iter()
+            .position(|c| series_colors_close(*c, current))
+            .unwrap_or(0);
+        for step in 1..=n {
+            let cand = SERIES_COLOR_PALETTE[(start + step) % n];
+            if !others.iter().any(|u| series_colors_close(*u, cand)) {
+                return cand;
+            }
+        }
+        distinct_fallback_color(start + others.len() + 1)
     }
 
     /// Get list of charted signal names
@@ -392,56 +546,87 @@ impl MultiSignalGraph {
         ui.same_line();
         ui.text("    ");
 
-        // Sliders on same row — use window right edge for sizing so they don't overflow
-        let content_max = ui.window_content_region_max();
-        let cursor = ui.cursor_pos();
-        let avail = (content_max[0] - cursor[0] - 8.0).max(80.0);  // 8px padding from right edge
-        let timeline_width = avail * 0.70;
-        let window_width = avail * 0.30;
+        // Sliders on same row — only show when we have data (CSV loaded)
+        if let (Some(_data_start), Some(_data_end)) = (self.data_start_time, self.data_end_time) {
+            // Use chart width from previous frame — chart draws correctly, we match its bounds
+            let chart_width = self.last_chart_width.unwrap_or_else(|| ui.content_region_avail()[0]);
+            let cursor_x = ui.cursor_pos()[0];
+            let avail = (chart_width - cursor_x - 8.0).max(10.0);
+            let timeline_width = avail * 0.70;
+            let window_width = avail * 0.30;
+            let slider_rows = if self.secondary_log_loaded { 36.0 } else { 18.0 };
 
-        ui.same_line();
+            ui.same_line();
+            ui.child_window("##chart_sliders")
+                .size([avail, slider_rows])
+                .border(false)
+                .build(|| {
+                    ui.group(|| {
+                        // Timeline scrubber - using overall data time range
+                        if let (Some(data_start), Some(data_end)) = (self.data_start_time, self.data_end_time) {
+                            let total_duration_secs = (data_end - data_start).num_seconds() as f32;
+                            let total_duration_secs = total_duration_secs.max(5.0);
 
-        // Timeline scrubber - using overall data time range
-        if let (Some(data_start), Some(data_end)) = (self.data_start_time, self.data_end_time) {
-            let total_duration_secs = (data_end - data_start).num_seconds() as f32;
-            let total_duration_secs = total_duration_secs.max(5.0);
+                            if let Some(ct) = current_time {
+                                let current_offset = (ct - data_start).num_seconds() as f32;
+                                let timeline_pos = (current_offset / total_duration_secs).clamp(0.0, 1.0);
 
-            if let Some(ct) = current_time {
-                let current_offset = (ct - data_start).num_seconds() as f32;
-                let timeline_pos = (current_offset / total_duration_secs).clamp(0.0, 1.0);
+                                if let Some(new_pos) = self.timeline_slider_widget(ui, "##timeline_slider", timeline_pos, total_duration_secs, timeline_width) {
+                                    let new_offset = new_pos * total_duration_secs;
+                                    let target_time = data_start + Duration::seconds(new_offset as i64);
+                                    let seek_offset_secs = (target_time - ct).num_milliseconds() as f32 / 1000.0;
+                                    self.seek_request = Some(seek_offset_secs);
+                                }
+                            }
+                        }
 
-                if let Some(new_pos) = self.timeline_slider_widget(ui, "##timeline_slider", timeline_pos, total_duration_secs, timeline_width) {
-                    // Handle timeline scrubbing - use RELATIVE seek like the chart does
-                    let new_offset = new_pos * total_duration_secs;
-                    let target_time = data_start + Duration::seconds(new_offset as i64);
-                    // Positive value = relative offset from current time
-                    let seek_offset_secs = (target_time - ct).num_milliseconds() as f32 / 1000.0;
-                    self.seek_request = Some(seek_offset_secs);
-                }
-            }
+                        ui.same_line();
+
+                        // Zoom slider
+                        let recording_duration_secs = {
+                            let mut earliest = None::<DateTime<Utc>>;
+                            let mut latest = None::<DateTime<Utc>>;
+                            for s in self.series.values() {
+                                if let Some((_, ts)) = s.data_points.first() {
+                                    earliest = Some(earliest.map_or(*ts, |e: DateTime<Utc>| e.min(*ts)));
+                                }
+                                if let Some((_, ts)) = s.data_points.last() {
+                                    latest = Some(latest.map_or(*ts, |l: DateTime<Utc>| l.max(*ts)));
+                                }
+                            }
+                            match (earliest, latest) {
+                                (Some(first), Some(last)) => (last - first).num_seconds() as f32,
+                                _ => 60.0,
+                            }
+                        }.max(5.0);
+
+                        self.log_slider_widget_full_width(ui, "##time_window_slider", 1.0, recording_duration_secs, window_width);
+                    });
+
+                    // Second row: shift secondary timestamps on the primary axis (same widget style as timeline)
+                    if self.secondary_log_loaded {
+                        if let (Some(data_start), Some(data_end)) = (self.data_start_time, self.data_end_time) {
+                            ui.group(|| {
+                                let primary_dur = ((data_end - data_start).num_seconds() as f32).max(5.0);
+                                let mut sec_span = primary_dur;
+                                for s in self.series.values().filter(|s| s.is_secondary) {
+                                    if let (Some(a), Some(b)) = (s.data_points.first(), s.data_points.last()) {
+                                        sec_span = sec_span.max((b.1 - a.1).num_seconds() as f32);
+                                    }
+                                }
+                                let range_secs = (primary_dur + sec_span).max(120.0);
+                                let half = range_secs / 2.0;
+                                let pos = ((self.secondary_alignment_offset_secs + half) / range_secs).clamp(0.0, 1.0);
+                                if let Some(new_pos) = self.offset_slider_widget(ui, "##offset_slider", pos, range_secs, timeline_width) {
+                                    self.secondary_alignment_offset_secs = new_pos * range_secs - half;
+                                }
+                                ui.same_line();
+                                ui.dummy([window_width, 14.0]);
+                            });
+                        }
+                    }
+                });
         }
-
-        ui.same_line();
-
-        // Zoom slider — use first()/last() since data is time-sorted
-        let recording_duration_secs = {
-            let mut earliest = None::<DateTime<Utc>>;
-            let mut latest = None::<DateTime<Utc>>;
-            for s in self.series.values() {
-                if let Some((_, ts)) = s.data_points.first() {
-                    earliest = Some(earliest.map_or(*ts, |e: DateTime<Utc>| e.min(*ts)));
-                }
-                if let Some((_, ts)) = s.data_points.last() {
-                    latest = Some(latest.map_or(*ts, |l: DateTime<Utc>| l.max(*ts)));
-                }
-            }
-            match (earliest, latest) {
-                (Some(first), Some(last)) => (last - first).num_seconds() as f32,
-                _ => 60.0,
-            }
-        }.max(5.0); // Minimum 5 second recording
-
-        self.log_slider_widget_full_width(ui, "##time_window_slider", 1.0, recording_duration_secs, window_width);
 
         // Signal picker popup
         if self.show_signal_picker {
@@ -456,8 +641,9 @@ impl MultiSignalGraph {
             return;
         }
 
-        // Graph area
+        // Graph area — save width for slider bounds next frame (chart draws correctly)
         let size = [ui.content_region_avail()[0], self.graph_height];
+        self.last_chart_width = Some(size[0]);
         let draw_list = ui.get_window_draw_list();
         let cursor_pos = ui.cursor_screen_pos();
         let pos_min = cursor_pos;
@@ -528,7 +714,9 @@ impl MultiSignalGraph {
         let mut shared_max = f64::NEG_INFINITY;
         if shared_visible_count >= 2 {
             for (key, series) in self.series.iter().filter(|(k, s)| s.visible && self.shared_y_signals.contains(*k)) {
-                let (min, max) = series.get_value_range_in_window(time_start, time_end);
+                let align = self.secondary_align_duration(series.is_secondary);
+                let (rw0, rw1) = raw_time_window_matching_primary_visible_range(time_start, time_end, align);
+                let (min, max) = series.get_value_range_in_window(rw0, rw1);
                 shared_min = shared_min.min(min);
                 shared_max = shared_max.max(max);
             }
@@ -555,9 +743,10 @@ impl MultiSignalGraph {
                 continue;
             }
 
-            // Binary search for window boundaries — O(log n) instead of O(n) linear scan
-            let start_idx = series.data_points.partition_point(|(_, ts)| *ts < time_start);
-            let end_idx = series.data_points.partition_point(|(_, ts)| *ts <= time_end);
+            let align = self.secondary_align_duration(series.is_secondary);
+            let (raw_start, raw_end) = raw_time_window_matching_primary_visible_range(time_start, time_end, align);
+            let start_idx = series.data_points.partition_point(|(_, ts)| *ts < raw_start);
+            let end_idx = series.data_points.partition_point(|(_, ts)| *ts <= raw_end);
             let window_points = &series.data_points[start_idx..end_idx];
 
             if window_points.len() < 2 {
@@ -572,6 +761,7 @@ impl MultiSignalGraph {
                 time_end,
                 pos_min,
                 pos_max,
+                align,
             );
 
             let use_shared = self.shared_y_signals.contains(key) && shared_visible_count >= 2;
@@ -683,12 +873,16 @@ impl MultiSignalGraph {
 
             let mut labels: Vec<(f64, f32, String, [f32; 4], f32)> = Vec::new();
             for (key, series) in self.series.iter().filter(|(_, s)| s.visible) {
-                if let Some(value) = series.get_value_at_time(mouse_time) {
+                let align = self.secondary_align_duration(series.is_secondary);
+                if let Some(value) = series.get_value_at_primary_time(mouse_time, align) {
                     let use_shared = self.shared_y_signals.contains(key) && shared_visible_count >= 2;
                     let (min_val, max_val) = if use_shared {
                         (shared_min, shared_max)
                     } else {
-                        series.get_value_range_in_window(time_start, time_end)
+                        {
+                            let (rw0, rw1) = raw_time_window_matching_primary_visible_range(time_start, time_end, align);
+                            series.get_value_range_in_window(rw0, rw1)
+                        }
                     };
                     let y_pos = self.value_to_y(value, min_val, max_val, pos_min, pos_max);
                     let label = format!("{:.1}", value);
@@ -786,8 +980,8 @@ impl MultiSignalGraph {
         ui.indent();
         let filter_lower = self.signal_filter.to_lowercase();
 
-        // Collect signals to add (can't add while iterating)
-        let mut to_add: Vec<SignalInfo> = Vec::new();
+        // Collect signals to add (can't add while iterating); bool = secondary recording
+        let mut to_add: Vec<(SignalInfo, bool)> = Vec::new();
         let mut to_remove: Vec<String> = Vec::new();
 
         for (idx, signal) in self.available_signals.iter().enumerate() {
@@ -799,29 +993,46 @@ impl MultiSignalGraph {
                 }
             }
 
-            let is_charted = self.has_signal(&signal.name);
-            let label = if is_charted { "[x]" } else { "[ ]" };
-
-            let _id = ui.push_id_int(idx as i32);
-            if ui.small_button(label) {
-                if is_charted {
-                    to_remove.push(signal.name.clone());
+            let _id = ui.push_id_int(idx as i32 * 2);
+            let pk = signal.key();
+            let is_primary = self.has_signal(&pk);
+            let label_p = if is_primary { "[x] A" } else { "[ ] A" };
+            if ui.small_button(label_p) {
+                if is_primary {
+                    to_remove.push(pk);
                 } else {
-                    to_add.push(signal.clone());
+                    to_add.push((signal.clone(), false));
                 }
             }
             ui.same_line();
+            if self.secondary_log_loaded {
+                let sk = signal.key_secondary();
+                let is_sec = self.has_signal(&sk);
+                let label_s = if is_sec { "[x] B" } else { "[ ] B" };
+                if ui.small_button(label_s) {
+                    if is_sec {
+                        to_remove.push(sk);
+                    } else {
+                        to_add.push((signal.clone(), true));
+                    }
+                }
+                ui.same_line();
+            }
             ui.text_colored([0.6, 0.8, 1.0, 1.0], &signal.name);
             ui.same_line();
             ui.text_colored([0.5, 0.5, 0.5, 1.0], format!("({})", signal.msg_name));
         }
 
         // Apply changes after iteration
-        for info in to_add {
-            self.add_signal(&info);
+        for (info, secondary) in to_add {
+            if secondary {
+                self.add_signal_secondary(&info);
+            } else {
+                self.add_signal(&info);
+            }
         }
-        for name in to_remove {
-            self.remove_signal(&name);
+        for key in to_remove {
+            self.remove_signal(&key);
         }
 
         ui.unindent();
@@ -852,7 +1063,9 @@ impl MultiSignalGraph {
         let series_data: Vec<(String, [f32; 4], f64, f64)> = self.series.values()
             .filter(|s| s.visible)
             .map(|s| {
-                let (min_val, max_val) = s.get_value_range_in_window(time_start, time_end);
+                let align = self.secondary_align_duration(s.is_secondary);
+                let (rw0, rw1) = raw_time_window_matching_primary_visible_range(time_start, time_end, align);
+                let (min_val, max_val) = s.get_value_range_in_window(rw0, rw1);
                 (s.name.clone(), s.color, min_val, max_val)
             })
             .collect();
@@ -1076,6 +1289,84 @@ impl MultiSignalGraph {
         if changed { Some(new_pos) } else { None }
     }
 
+    /// Same layout as the main timeline scrubber: maps 0–1 to alignment offset in `[-range_secs/2, +range_secs/2]`.
+    fn offset_slider_widget(&mut self, ui: &Ui, label: &str, current_pos: f32, range_secs: f32, width: f32) -> Option<f32> {
+        let id = ui.push_id(label);
+        let draw_list = ui.get_window_draw_list();
+        let style = ui.clone_style();
+        let cursor_pos = ui.cursor_screen_pos();
+
+        let height = 14.0;
+        let grab_size = 12.0;
+
+        let bg_min = cursor_pos;
+        let bg_max = [cursor_pos[0] + width, cursor_pos[1] + height];
+        let bg_color = style.colors[imgui::StyleColor::FrameBg as usize];
+        draw_list.add_rect(bg_min, bg_max, bg_color).filled(true).rounding(4.0).build();
+        draw_list.add_rect(bg_min, bg_max, style.colors[imgui::StyleColor::Border as usize])
+            .rounding(4.0).build();
+
+        let grab_x = bg_min[0] + current_pos * (bg_max[0] - bg_min[0]);
+        let grab_min = [grab_x - grab_size / 2.0, bg_min[1] + 2.0];
+        let grab_max = [grab_x + grab_size / 2.0, bg_max[1] - 2.0];
+
+        ui.dummy([width, height]);
+
+        let shared_y_popup_open = {
+            let id = CString::new("shared_y_popup").unwrap();
+            unsafe { imgui::sys::igIsPopupOpen_Str(id.as_ptr(), 0) }
+        };
+        let mouse_pos = ui.io().mouse_pos;
+        let is_hovered = mouse_pos[0] >= bg_min[0] && mouse_pos[0] <= bg_max[0] &&
+                          mouse_pos[1] >= bg_min[1] && mouse_pos[1] <= bg_max[1];
+        let is_mouse_clicked = ui.is_mouse_clicked(imgui::MouseButton::Left);
+        let is_mouse_released = ui.is_mouse_released(imgui::MouseButton::Left);
+
+        if !shared_y_popup_open && is_mouse_clicked && is_hovered {
+            self.offset_slider_dragging = true;
+        }
+        if is_mouse_released || shared_y_popup_open {
+            self.offset_slider_dragging = false;
+        }
+
+        let is_active = self.offset_slider_dragging && !shared_y_popup_open;
+
+        let grab_color = if is_active {
+            style.colors[imgui::StyleColor::SliderGrabActive as usize]
+        } else if is_hovered {
+            style.colors[imgui::StyleColor::SliderGrab as usize]
+        } else {
+            style.colors[imgui::StyleColor::SliderGrab as usize]
+        };
+
+        draw_list.add_rect(grab_min, grab_max, grab_color).filled(true).rounding(2.0).build();
+
+        let mut new_pos = current_pos;
+        let mut changed = false;
+        if is_active {
+            let rel_x = (mouse_pos[0] - bg_min[0]) / (bg_max[0] - bg_min[0]).max(0.001);
+            new_pos = rel_x.clamp(0.0, 1.0);
+            if (new_pos - current_pos).abs() > 0.001 {
+                changed = true;
+            }
+        }
+
+        let half = range_secs / 2.0;
+        let offset_secs = current_pos * range_secs - half;
+        let mut label_color = style.colors[imgui::StyleColor::Text as usize];
+        label_color[3] *= 0.45;
+        draw_list.add_text([bg_min[0] + 6.0, bg_min[1] + 1.0], label_color, "Offset B");
+
+        let value_text = format!("{:+.1}s", offset_secs);
+        let text_color = style.colors[imgui::StyleColor::Text as usize];
+        let text_x = bg_max[0] - value_text.len() as f32 * 7.0 - 8.0;
+        let text_y = bg_min[1] + 1.0;
+        draw_list.add_text([text_x, text_y], text_color, &value_text);
+
+        id.pop();
+        if changed { Some(new_pos) } else { None }
+    }
+
     /// Custom logarithmic slider widget with explicit width
     /// Shows actual time value inside the slider with logarithmic scaling
     fn log_slider_widget_full_width(&mut self, ui: &Ui, label: &str, min: f32, max: f32, width: f32) -> bool {
@@ -1176,6 +1467,7 @@ impl MultiSignalGraph {
 
         // Collect changes to apply after iteration
         let mut visibility_changes: Vec<(String, bool)> = Vec::new();
+        let mut color_changes: Vec<(String, [f32; 4])> = Vec::new();
         let mut to_remove: Vec<String> = Vec::new();
         let series_names: Vec<String> = self.series.keys().cloned().collect();
 
@@ -1183,12 +1475,34 @@ impl MultiSignalGraph {
             if let Some(series) = self.series.get(name) {
                 ui.same_line();
                 ui.group(|| {
-                    ui.color_button("##color", series.color);
+                    let _row_id = ui.push_id(name.as_str());
+
+                    let others: Vec<[f32; 4]> = series_names
+                        .iter()
+                        .filter(|n| *n != name)
+                        .filter_map(|n| self.series.get(n).map(|s| s.color))
+                        .collect();
+
+                    let swatch_clicked = ui
+                        .color_button_config("##swatch", series.color)
+                        .flags(ColorEditFlags::NO_PICKER | ColorEditFlags::NO_ALPHA | ColorEditFlags::NO_TOOLTIP)
+                        .build();
+                    if swatch_clicked {
+                        color_changes.push((
+                            name.clone(),
+                            Self::cycle_series_swatch_color(series.color, &others),
+                        ));
+                    }
                     ui.same_line();
 
                     let mut visible = series.visible;
                     let _id = ui.push_id_int(idx as i32);
-                    if ui.checkbox(&series.name, &mut visible) {
+                    let label = if series.is_secondary {
+                        format!("{} (B)", series.name)
+                    } else {
+                        series.name.clone()
+                    };
+                    if ui.checkbox(&label, &mut visible) {
                         visibility_changes.push((name.clone(), visible));
                     }
 
@@ -1201,7 +1515,8 @@ impl MultiSignalGraph {
 
                     // Value at current time (below the name, at vertical yellow line)
                     if let Some(ct) = current_time {
-                        if let Some(val) = series.get_value_at_time(ct) {
+                        let align = self.secondary_align_duration(series.is_secondary);
+                        if let Some(val) = series.get_value_at_primary_time(ct, align) {
                             ui.text_colored([0.7, 0.7, 0.7, 1.0], format!("{:.4}", val));
                         }
                     }
@@ -1210,6 +1525,11 @@ impl MultiSignalGraph {
         }
 
         // Apply changes after iteration
+        for (name, new_color) in color_changes {
+            if let Some(s) = self.series.get_mut(&name) {
+                s.color = new_color;
+            }
+        }
         for (name, visible) in visibility_changes {
             if let Some(s) = self.series.get_mut(&name) {
                 s.visible = visible;
@@ -1231,6 +1551,9 @@ impl MultiSignalGraph {
     /// Min-max per-pixel-column decimation with two-pass output.
     /// Returns (trend_polyline, envelope_lines, range_min, range_max).
     /// Computes min/max in the same pass as bucketing — avoids extra iteration.
+    ///
+    /// `alignment_offset`: added to each raw timestamp to get the chart (primary) axis time (`raw_to_primary_axis_time`);
+    /// use `Duration::zero()` for primary series.
     fn downsample_minmax_to_screen(
         &self,
         points: &[(f64, DateTime<Utc>)],
@@ -1238,6 +1561,7 @@ impl MultiSignalGraph {
         time_end: DateTime<Utc>,
         pos_min: [f32; 2],
         pos_max: [f32; 2],
+        alignment_offset: Duration,
     ) -> (Vec<[f32; 2]>, Vec<(f32, f32, f32)>, f64, f64) {
         let n = points.len();
         if n == 0 {
@@ -1267,7 +1591,8 @@ impl MultiSignalGraph {
             let round_to_pixel = |v: f32| (v * 2.0).round() / 2.0;
             let trend = points.iter()
                 .map(|(v, t)| {
-                    let x = round_to_pixel(self.time_to_x(*t, time_start, time_end, pos_min, pos_max));
+                    let t_axis = raw_to_primary_axis_time(*t, alignment_offset);
+                    let x = round_to_pixel(self.time_to_x(t_axis, time_start, time_end, pos_min, pos_max));
                     let y = round_to_pixel(self.value_to_y(*v, min_val, max_val, pos_min, pos_max));
                     [x, y]
                 })
@@ -1292,7 +1617,8 @@ impl MultiSignalGraph {
         let mut buckets: Vec<Option<Bucket>> = (0..width).map(|_| None).collect();
 
         for (v, t) in points.iter() {
-            let elapsed_ms = (*t - time_start).num_milliseconds() as f64;
+            let t_axis = raw_to_primary_axis_time(*t, alignment_offset);
+            let elapsed_ms = (t_axis - time_start).num_milliseconds() as f64;
             let frac = elapsed_ms / total_duration_ms;
             let px = ((frac * width as f64).floor() as usize).min(width - 1);
 
@@ -1399,6 +1725,40 @@ impl MultiSignalGraph {
         let elapsed = (time - time_start).num_milliseconds() as f64;
         let normalized = (elapsed / total_duration).clamp(0.0, 1.0);
         pos_min[0] + (normalized as f32) * (pos_max[0] - pos_min[0])
+    }
+}
+
+#[cfg(test)]
+mod time_axis_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn raw_window_matches_axis_mapping_for_secondary() {
+        let t0 = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        let time_start = t0 + Duration::seconds(100);
+        let time_end = t0 + Duration::seconds(200);
+        let align = Duration::seconds(15);
+        let (raw_start, raw_end) = raw_time_window_matching_primary_visible_range(time_start, time_end, align);
+
+        let mid_raw = raw_start + Duration::seconds(40);
+        let mid_axis = raw_to_primary_axis_time(mid_raw, align);
+        assert!(
+            mid_axis >= time_start && mid_axis <= time_end,
+            "mapped time should stay inside primary window"
+        );
+
+        assert_eq!(raw_to_primary_axis_time(raw_start, align), time_start);
+        assert_eq!(raw_to_primary_axis_time(raw_end, align), time_end);
+    }
+
+    #[test]
+    fn primary_series_align_zero_is_identity() {
+        let t = Utc.with_ymd_and_hms(2021, 6, 15, 12, 0, 0).unwrap();
+        assert_eq!(raw_to_primary_axis_time(t, Duration::zero()), t);
+        let (a, b) = raw_time_window_matching_primary_visible_range(t, t + Duration::seconds(5), Duration::zero());
+        assert_eq!(a, t);
+        assert_eq!(b, t + Duration::seconds(5));
     }
 }
 
