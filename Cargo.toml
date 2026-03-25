@@ -1,6 +1,6 @@
 [package]
 name = "dermo"
-version = "0.1.71"
+version = "0.1.75"
 edition = "2021"
 default-run = "dermo"
 description = "Data Extraction and Real-Time Message Observer"

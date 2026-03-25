@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "dermo"
-version = "0.1.71"
+version = "0.1.75"
 dependencies = [
  "anyhow",
  "async-trait",

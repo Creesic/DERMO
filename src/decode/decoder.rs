@@ -11,6 +11,8 @@ pub struct DecodedSignal {
     pub physical_value: f64,
     /// Raw value (before factor/offset)
     pub raw_value: u64,
+    /// Raw value as signed integer for display (sign-extended when the signal is signed)
+    pub raw_integer: i64,
     /// Signal unit
     pub unit: Option<String>,
     /// Message timestamp
@@ -67,11 +69,13 @@ impl SignalDecoder {
 
         // Apply factor and offset to get physical value
         let physical_value = (raw_value as f64) * signal.factor + signal.offset;
+        let raw_integer = raw_value as i64;
 
         Some(DecodedSignal {
             name: signal.name.clone(),
             physical_value,
             raw_value,
+            raw_integer,
             unit: signal.unit.clone(),
             timestamp: msg.timestamp,
             message_id: msg.id,

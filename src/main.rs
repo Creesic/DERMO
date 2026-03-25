@@ -760,7 +760,7 @@ impl AppState {
             for signal in &signals {
                 let key = format!("{}@bus{}", signal.name, msg.bus);
                 if charted.contains(&key) {
-                    self.charts.add_point(&key, signal.physical_value, msg.timestamp);
+                    self.charts.add_point(&key, signal.physical_value, signal.raw_integer, msg.timestamp);
                 }
             }
         }
@@ -770,7 +770,7 @@ impl AppState {
                 for signal in &signals {
                     let key = format!("{}@bus{}~B", signal.name, msg.bus);
                     if charted.contains(&key) {
-                        self.charts.add_point(&key, signal.physical_value, msg.timestamp);
+                        self.charts.add_point(&key, signal.physical_value, signal.raw_integer, msg.timestamp);
                     }
                 }
             }
@@ -823,7 +823,7 @@ impl AppState {
                         let signals = self.signal_decoder.decode_message(&msg);
                         for signal in &signals {
                             if signal.name == signal_name {
-                                self.charts.add_point(signal_key, signal.physical_value, msg.timestamp);
+                                self.charts.add_point(signal_key, signal.physical_value, signal.raw_integer, msg.timestamp);
                             }
                         }
                     }
@@ -1893,7 +1893,16 @@ fn main() {
                         .opened(&mut state.show_charts)
                         .build(|| {
                             state.charts.set_secondary_log_loaded(state.file_secondary_loaded);
-                            state.charts.render(ui, current_time, state.playback.is_playing());
+                            state.charts.render(
+                                ui,
+                                current_time,
+                                state.playback.is_playing(),
+                                if state.dbc_loaded {
+                                    Some(&state.dbc_file)
+                                } else {
+                                    None
+                                },
+                            );
                         });
 
                     // Handle seek request from chart click
@@ -2119,7 +2128,7 @@ fn main() {
                         for signal in &decoded {
                             let key = format!("{}@bus{}", signal.name, msg.message.bus);
                             if state.charts.has_signal(&key) {
-                                state.charts.add_point(&key, signal.physical_value, msg.timestamp);
+                                state.charts.add_point(&key, signal.physical_value, signal.raw_integer, msg.timestamp);
                             }
                         }
                     }

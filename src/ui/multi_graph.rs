@@ -1,7 +1,9 @@
-use imgui::{ColorEditFlags, Ui, MouseButton};
+use imgui::{ColorEditFlags, SelectableFlags, Ui, MouseButton};
 use chrono::{DateTime, Utc, Duration};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
+
+use crate::core::DbcFile;
 
 // --- Secondary recording time axis (single invariant) ---
 //
@@ -19,6 +21,24 @@ use std::ffi::CString;
 #[inline]
 fn raw_to_primary_axis_time(raw: DateTime<Utc>, align: Duration) -> DateTime<Utc> {
     raw + align
+}
+
+/// Same decoded label as the bit visualizer's blue column: VAL_ enum text, or physical + unit.
+fn dbc_decoded_label_like_bitviz(dbc: &DbcFile, msg_id: u32, signal_name: &str, raw_i64: i64) -> Option<String> {
+    let msg = dbc.get_message(msg_id)?;
+    let sig = msg.signals.iter().find(|s| s.name == signal_name)?;
+    if let Some(desc) = dbc
+        .value_tables
+        .get(&sig.name)
+        .and_then(|descriptions| descriptions.iter().find(|d| d.value == raw_i64).map(|d| d.description.clone()))
+    {
+        return Some(desc);
+    }
+    let physical_value = (raw_i64 as f64) * sig.factor + sig.offset;
+    Some(match &sig.unit {
+        Some(u) if !u.is_empty() => format!("{:.3} {}", physical_value, u),
+        _ => format!("{:.3}", physical_value),
+    })
 }
 
 /// Distinct series colors (RGBA). Assignment avoids reusing a color already in use.
@@ -89,7 +109,8 @@ pub struct DataSeries {
     pub bus: u8,
     /// When true, points come from the secondary recording; timestamps align via [`MultiSignalGraph::secondary_alignment_offset_secs`].
     pub is_secondary: bool,
-    pub data_points: Vec<(f64, DateTime<Utc>)>,
+    /// `(physical, raw_integer, time)` — physical matches DBC scaling; raw is the decoded integer on the bus.
+    pub data_points: Vec<(f64, i64, DateTime<Utc>)>,
     pub color: [f32; 4],
     pub visible: bool,
     max_points: usize,
@@ -109,8 +130,8 @@ impl DataSeries {
         }
     }
 
-    pub fn add_point(&mut self, value: f64, timestamp: DateTime<Utc>) {
-        self.data_points.push((value, timestamp));
+    pub fn add_point(&mut self, value: f64, raw_integer: i64, timestamp: DateTime<Utc>) {
+        self.data_points.push((value, raw_integer, timestamp));
 
         // Batch trim: only drain when 10% over max, trim back to 90% of max.
         // This amortizes the O(n) memmove cost across many insertions.
@@ -128,12 +149,12 @@ impl DataSeries {
     /// Get min/max value in the time window. Uses binary search to slice — O(log n + k) instead of O(n).
     /// Critical for performance with large logs: previously iterated all 200k+ points per call.
     pub fn get_value_range_in_window(&self, time_start: DateTime<Utc>, time_end: DateTime<Utc>) -> (f64, f64) {
-        let start_idx = self.data_points.partition_point(|(_, ts)| *ts < time_start);
-        let end_idx = self.data_points.partition_point(|(_, ts)| *ts <= time_end);
+        let start_idx = self.data_points.partition_point(|(_, _, ts)| *ts < time_start);
+        let end_idx = self.data_points.partition_point(|(_, _, ts)| *ts <= time_end);
         let window = &self.data_points[start_idx..end_idx];
 
         let (min, max) = window.iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), (v, _)| {
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), (v, _, _)| {
                 (min.min(*v), max.max(*v))
             });
 
@@ -145,7 +166,7 @@ impl DataSeries {
     }
 
     pub fn current_value(&self) -> Option<f64> {
-        self.data_points.last().map(|(v, _)| *v)
+        self.data_points.last().map(|(v, _, _)| *v)
     }
 
     /// Value at `primary_time` on the chart axis: looks up raw sample at `primary_time - align`
@@ -155,23 +176,42 @@ impl DataSeries {
         self.get_value_at_time(raw)
     }
 
-    /// Get interpolated value at a specific time. Returns None if outside data range.
+    pub fn get_value_and_raw_at_primary_time(
+        &self,
+        primary_time: DateTime<Utc>,
+        align: Duration,
+    ) -> Option<(f64, i64)> {
+        let t = primary_time - align;
+        self.get_value_and_raw_at_time(t)
+    }
+
+    /// Get interpolated physical value at a specific time. Returns None if outside data range.
     pub fn get_value_at_time(&self, t: DateTime<Utc>) -> Option<f64> {
-        let idx = self.data_points.partition_point(|(_, ts)| *ts < t);
+        self.get_value_and_raw_at_time(t).map(|(v, _)| v)
+    }
+
+    /// Physical value (linearly interpolated) and raw integer from the nearer sample in time.
+    pub fn get_value_and_raw_at_time(&self, t: DateTime<Utc>) -> Option<(f64, i64)> {
+        let idx = self.data_points.partition_point(|(_, _, ts)| *ts < t);
         if idx == 0 {
-            return self.data_points.first().map(|(v, _)| *v);
+            return self.data_points.first().map(|(v, r, _)| (*v, *r));
         }
         if idx >= self.data_points.len() {
-            return self.data_points.last().map(|(v, _)| *v);
+            return self.data_points.last().map(|(v, r, _)| (*v, *r));
         }
-        let (v_prev, t_prev) = self.data_points[idx - 1];
-        let (v_next, t_next) = self.data_points[idx];
+        let (v_prev, r_prev, t_prev) = self.data_points[idx - 1];
+        let (v_next, r_next, t_next) = self.data_points[idx];
         let dt = (t_next - t_prev).num_milliseconds() as f64;
-        if dt <= 0.0 {
-            return Some(v_next);
-        }
-        let frac = (t - t_prev).num_milliseconds() as f64 / dt;
-        Some(v_prev + frac * (v_next - v_prev))
+        let phys = if dt <= 0.0 {
+            v_next
+        } else {
+            let frac = (t - t_prev).num_milliseconds() as f64 / dt;
+            v_prev + frac * (v_next - v_prev)
+        };
+        let ms_prev = (t - t_prev).num_milliseconds().abs();
+        let ms_next = (t_next - t).num_milliseconds().abs();
+        let raw = if ms_prev <= ms_next { r_prev } else { r_next };
+        Some((phys, raw))
     }
 }
 
@@ -249,12 +289,12 @@ pub struct MultiSignalGraph {
     /// Overall data time range (independent of charted signals)
     data_start_time: Option<DateTime<Utc>>,
     data_end_time: Option<DateTime<Utc>>,
-    /// Chart width from previous frame — used for slider bounds (chart draws correctly, we match it)
-    last_chart_width: Option<f32>,
     /// Second CAN log is available (drives signal picker + offset row).
     secondary_log_loaded: bool,
     /// Seconds added to secondary timestamps when drawn on the primary time axis (alignment).
     pub secondary_alignment_offset_secs: f32,
+    /// Legend live value: when key is in set, show DBC decoded (blue); otherwise gray `{:.4}` physical.
+    legend_value_show_dbc: HashSet<String>,
 }
 
 impl MultiSignalGraph {
@@ -276,9 +316,9 @@ impl MultiSignalGraph {
             timeline_action: None,
             data_start_time: None,
             data_end_time: None,
-            last_chart_width: None,
             secondary_log_loaded: false,
             secondary_alignment_offset_secs: 0.0,
+            legend_value_show_dbc: HashSet::new(),
         }
     }
 
@@ -308,8 +348,8 @@ impl MultiSignalGraph {
     pub fn zoom_out(&mut self) {
         let max_secs = self.series.values()
             .filter_map(|s| {
-                let first = s.data_points.first()?.1;
-                let last = s.data_points.last()?.1;
+                let first = s.data_points.first()?.2;
+                let last = s.data_points.last()?.2;
                 Some((last - first).num_seconds() as f32)
             })
             .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
@@ -398,6 +438,7 @@ impl MultiSignalGraph {
         self.series.remove(key);
         self.selected_signals.remove(key);
         self.shared_y_signals.remove(key);
+        self.legend_value_show_dbc.remove(key);
     }
 
     /// Restore chart signals from savestate (keys like `signal@bus0` or `signal@bus0~B`)
@@ -430,9 +471,9 @@ impl MultiSignalGraph {
     }
 
     /// Add a data point to a series
-    pub fn add_point(&mut self, key: &str, value: f64, timestamp: DateTime<Utc>) {
+    pub fn add_point(&mut self, key: &str, value: f64, raw_integer: i64, timestamp: DateTime<Utc>) {
         if let Some(series) = self.series.get_mut(key) {
-            series.add_point(value, timestamp);
+            series.add_point(value, raw_integer, timestamp);
         }
     }
 
@@ -457,6 +498,7 @@ impl MultiSignalGraph {
         self.series.clear();
         self.selected_signals.clear();
         self.shared_y_signals.clear();
+        self.legend_value_show_dbc.clear();
     }
 
     /// Pick a palette color not already used by another series (falls back to generated hue).
@@ -493,7 +535,8 @@ impl MultiSignalGraph {
 
     /// Render the charts panel
     /// Shows a sliding time window around current_time.
-    pub fn render(&mut self, ui: &Ui, current_time: Option<DateTime<Utc>>, _is_playing: bool) {
+    /// `dbc` is used to show the same decoded value text as the bit visualizer (enum / physical + unit).
+    pub fn render(&mut self, ui: &Ui, current_time: Option<DateTime<Utc>>, _is_playing: bool, dbc: Option<&DbcFile>) {
         // Toolbar: +, Shared Y, Play controls, Timeline slider, Window slider — all on one row
         if ui.small_button("+") {
             self.show_signal_picker = !self.show_signal_picker;
@@ -548,15 +591,15 @@ impl MultiSignalGraph {
 
         // Sliders on same row — only show when we have data (CSV loaded)
         if let (Some(_data_start), Some(_data_end)) = (self.data_start_time, self.data_end_time) {
-            // Use chart width from previous frame — chart draws correctly, we match its bounds
-            let chart_width = self.last_chart_width.unwrap_or_else(|| ui.content_region_avail()[0]);
-            let cursor_x = ui.cursor_pos()[0];
-            let avail = (chart_width - cursor_x - 8.0).max(10.0);
+            // Remaining width on this row (same coordinate system as the graph below). Do not mix
+            // last-frame full width with current cursor — that breaks after dock/resize and mis-sizes
+            // the child vs. the actual Charts window.
+            ui.same_line();
+            let avail = (ui.content_region_avail()[0] - 8.0).max(10.0);
             let timeline_width = avail * 0.70;
             let window_width = avail * 0.30;
             let slider_rows = if self.secondary_log_loaded { 36.0 } else { 18.0 };
 
-            ui.same_line();
             ui.child_window("##chart_sliders")
                 .size([avail, slider_rows])
                 .border(false)
@@ -587,10 +630,10 @@ impl MultiSignalGraph {
                             let mut earliest = None::<DateTime<Utc>>;
                             let mut latest = None::<DateTime<Utc>>;
                             for s in self.series.values() {
-                                if let Some((_, ts)) = s.data_points.first() {
+                                if let Some((_, _, ts)) = s.data_points.first() {
                                     earliest = Some(earliest.map_or(*ts, |e: DateTime<Utc>| e.min(*ts)));
                                 }
-                                if let Some((_, ts)) = s.data_points.last() {
+                                if let Some((_, _, ts)) = s.data_points.last() {
                                     latest = Some(latest.map_or(*ts, |l: DateTime<Utc>| l.max(*ts)));
                                 }
                             }
@@ -611,7 +654,7 @@ impl MultiSignalGraph {
                                 let mut sec_span = primary_dur;
                                 for s in self.series.values().filter(|s| s.is_secondary) {
                                     if let (Some(a), Some(b)) = (s.data_points.first(), s.data_points.last()) {
-                                        sec_span = sec_span.max((b.1 - a.1).num_seconds() as f32);
+                                        sec_span = sec_span.max((b.2 - a.2).num_seconds() as f32);
                                     }
                                 }
                                 let range_secs = (primary_dur + sec_span).max(120.0);
@@ -641,9 +684,8 @@ impl MultiSignalGraph {
             return;
         }
 
-        // Graph area — save width for slider bounds next frame (chart draws correctly)
+        // Graph area
         let size = [ui.content_region_avail()[0], self.graph_height];
-        self.last_chart_width = Some(size[0]);
         let draw_list = ui.get_window_draw_list();
         let cursor_pos = ui.cursor_screen_pos();
         let pos_min = cursor_pos;
@@ -660,10 +702,10 @@ impl MultiSignalGraph {
             let mut earliest = None::<DateTime<Utc>>;
             let mut latest = None::<DateTime<Utc>>;
             for s in self.series.values() {
-                if let Some((_, ts)) = s.data_points.first() {
+                if let Some((_, _, ts)) = s.data_points.first() {
                     earliest = Some(earliest.map_or(*ts, |e: DateTime<Utc>| e.min(*ts)));
                 }
-                if let Some((_, ts)) = s.data_points.last() {
+                if let Some((_, _, ts)) = s.data_points.last() {
                     latest = Some(latest.map_or(*ts, |l: DateTime<Utc>| l.max(*ts)));
                 }
             }
@@ -745,8 +787,8 @@ impl MultiSignalGraph {
 
             let align = self.secondary_align_duration(series.is_secondary);
             let (raw_start, raw_end) = raw_time_window_matching_primary_visible_range(time_start, time_end, align);
-            let start_idx = series.data_points.partition_point(|(_, ts)| *ts < raw_start);
-            let end_idx = series.data_points.partition_point(|(_, ts)| *ts <= raw_end);
+            let start_idx = series.data_points.partition_point(|(_, _, ts)| *ts < raw_start);
+            let end_idx = series.data_points.partition_point(|(_, _, ts)| *ts <= raw_end);
             let window_points = &series.data_points[start_idx..end_idx];
 
             if window_points.len() < 2 {
@@ -964,7 +1006,7 @@ impl MultiSignalGraph {
         }
 
         // Legend (always shown)
-        self.draw_legend(ui, current_time, time_start, time_end);
+        self.draw_legend(ui, current_time, time_start, time_end, dbc);
     }
 
     fn render_signal_picker(&mut self, ui: &Ui) {
@@ -1461,7 +1503,14 @@ impl MultiSignalGraph {
         changed
     }
 
-    fn draw_legend(&mut self, ui: &Ui, current_time: Option<DateTime<Utc>>, _time_start: DateTime<Utc>, _time_end: DateTime<Utc>) {
+    fn draw_legend(
+        &mut self,
+        ui: &Ui,
+        current_time: Option<DateTime<Utc>>,
+        _time_start: DateTime<Utc>,
+        _time_end: DateTime<Utc>,
+        dbc: Option<&DbcFile>,
+    ) {
         ui.separator();
         ui.text("Signals:");
 
@@ -1469,6 +1518,8 @@ impl MultiSignalGraph {
         let mut visibility_changes: Vec<(String, bool)> = Vec::new();
         let mut color_changes: Vec<(String, [f32; 4])> = Vec::new();
         let mut to_remove: Vec<String> = Vec::new();
+        let mut legend_click_toggle: Vec<String> = Vec::new();
+        let mut legend_stale_dbc_clear: Vec<String> = Vec::new();
         let series_names: Vec<String> = self.series.keys().cloned().collect();
 
         for (idx, name) in series_names.iter().enumerate() {
@@ -1513,11 +1564,56 @@ impl MultiSignalGraph {
                         to_remove.push(name.clone());
                     }
 
-                    // Value at current time (below the name, at vertical yellow line)
+                    // One live value: gray = interpolated physical; click toggles blue = DBC decoded (bit viz style)
                     if let Some(ct) = current_time {
                         let align = self.secondary_align_duration(series.is_secondary);
-                        if let Some(val) = series.get_value_at_primary_time(ct, align) {
-                            ui.text_colored([0.7, 0.7, 0.7, 1.0], format!("{:.4}", val));
+                        if let Some((phys, raw)) = series.get_value_and_raw_at_primary_time(ct, align) {
+                            let mut show_dbc = self.legend_value_show_dbc.contains(name);
+                            let dbc_label = dbc.and_then(|d| {
+                                dbc_decoded_label_like_bitviz(d, series.msg_id, &series.name, raw)
+                            });
+                            if show_dbc && dbc_label.is_none() {
+                                legend_stale_dbc_clear.push(name.clone());
+                                show_dbc = false;
+                            }
+                            let (display, color): (String, [f32; 4]) = if show_dbc {
+                                let text = dbc_label
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{:.4}", phys));
+                                (text, [0.45, 0.9, 1.0, 1.0])
+                            } else {
+                                (format!("{:.4}", phys), [0.65, 0.65, 0.65, 1.0])
+                            };
+
+                            if dbc_label.is_some() {
+                                // Stable ## id so the label can change every frame without breaking clicks
+                                let id_label = format!("{}##legendval_{}", display, name);
+                                // Width must be explicit: default 0 uses all remaining line width (huge hover rect)
+                                let text_w = ui.calc_text_size(&display)[0];
+                                let _text_style =
+                                    ui.push_style_color(imgui::StyleColor::Text, color);
+                                // Selectable uses Header colors for hover; keep hit target without a tint bar
+                                let _hdr = ui.push_style_color(imgui::StyleColor::Header, [0.0; 4]);
+                                let _hdr_hov =
+                                    ui.push_style_color(imgui::StyleColor::HeaderHovered, [0.0; 4]);
+                                let _hdr_act =
+                                    ui.push_style_color(imgui::StyleColor::HeaderActive, [0.0; 4]);
+                                let clicked = ui
+                                    .selectable_config(&id_label)
+                                    .selected(false)
+                                    .flags(SelectableFlags::ALLOW_ITEM_OVERLAP)
+                                    .size([text_w + 6.0, 0.0])
+                                    .build();
+                                drop(_hdr_act);
+                                drop(_hdr_hov);
+                                drop(_hdr);
+                                drop(_text_style);
+                                if clicked {
+                                    legend_click_toggle.push(name.clone());
+                                }
+                            } else {
+                                ui.text_colored(color, &display);
+                            }
                         }
                     }
                 });
@@ -1525,6 +1621,16 @@ impl MultiSignalGraph {
         }
 
         // Apply changes after iteration
+        for name in legend_stale_dbc_clear {
+            self.legend_value_show_dbc.remove(&name);
+        }
+        for name in legend_click_toggle {
+            if self.legend_value_show_dbc.contains(&name) {
+                self.legend_value_show_dbc.remove(&name);
+            } else {
+                self.legend_value_show_dbc.insert(name);
+            }
+        }
         for (name, new_color) in color_changes {
             if let Some(s) = self.series.get_mut(&name) {
                 s.color = new_color;
@@ -1556,7 +1662,7 @@ impl MultiSignalGraph {
     /// use `Duration::zero()` for primary series.
     fn downsample_minmax_to_screen(
         &self,
-        points: &[(f64, DateTime<Utc>)],
+        points: &[(f64, i64, DateTime<Utc>)],
         time_start: DateTime<Utc>,
         time_end: DateTime<Utc>,
         pos_min: [f32; 2],
@@ -1580,7 +1686,7 @@ impl MultiSignalGraph {
         // Sparse case: no decimation, compute min/max in same pass
         if n <= width / 2 {
             let (min_val, max_val) = points.iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), (v, _)| {
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), (v, _, _)| {
                     (min.min(*v), max.max(*v))
                 });
             let (min_val, max_val) = if min_val == f64::INFINITY {
@@ -1590,7 +1696,7 @@ impl MultiSignalGraph {
             };
             let round_to_pixel = |v: f32| (v * 2.0).round() / 2.0;
             let trend = points.iter()
-                .map(|(v, t)| {
+                .map(|(v, _, t)| {
                     let t_axis = raw_to_primary_axis_time(*t, alignment_offset);
                     let x = round_to_pixel(self.time_to_x(t_axis, time_start, time_end, pos_min, pos_max));
                     let y = round_to_pixel(self.value_to_y(*v, min_val, max_val, pos_min, pos_max));
@@ -1616,7 +1722,7 @@ impl MultiSignalGraph {
         // Assign every data point to its pixel column bucket
         let mut buckets: Vec<Option<Bucket>> = (0..width).map(|_| None).collect();
 
-        for (v, t) in points.iter() {
+        for (v, _, t) in points.iter() {
             let t_axis = raw_to_primary_axis_time(*t, alignment_offset);
             let elapsed_ms = (t_axis - time_start).num_milliseconds() as f64;
             let frac = elapsed_ms / total_duration_ms;
