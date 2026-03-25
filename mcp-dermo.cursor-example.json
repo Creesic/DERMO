@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "dermo": {
+      "command": "cargo",
+      "args": ["run", "--bin", "dermo_mcp", "--release"],
+      "cwd": "REPLACE_WITH_ABSOLUTE_PATH_TO_THIS_REPO"
+    }
+  }
+}

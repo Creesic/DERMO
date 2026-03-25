@@ -3,7 +3,10 @@ pub mod csv;
 pub mod rlog;
 
 pub use cabana::{load_cabana_rlog, load_cabana_rlog_with_progress, load_cabana_session};
-pub use csv::{load_csv, load_csv_with_progress, load_csv_streaming, ProgressCallback, ChunkCallback};
+pub use csv::{
+    load_csv, load_csv_limited, load_csv_streaming, load_csv_with_progress, ChunkCallback,
+    ProgressCallback,
+};
 pub use rlog::load_rlog;
 
 use anyhow::Result;
@@ -66,6 +69,50 @@ fn is_csv(data: &[u8]) -> bool {
             text.lines().take(5).any(|line| line.chars().filter(|&c| c == ',').count() >= 2)
         }
         Err(_) => false,
+    }
+}
+
+/// Result of [`load_file_limited`]: a bounded number of frames and whether more existed.
+pub struct FileLimitedResult {
+    pub messages: Vec<CanMessage>,
+    /// True if the log contained more frames than returned (CSV or truncated rlog).
+    pub truncated: bool,
+    /// Total frame count when the full file was loaded (rlog/cabana only); `None` for CSV limited reads.
+    pub total_in_file: Option<usize>,
+}
+
+/// Load at most `max_messages` frames (clamped to 1..=100_000). CSV stops early; rlog loads fully then truncates.
+pub fn load_file_limited(path: &str, max_messages: usize) -> Result<FileLimitedResult> {
+    let max_messages = max_messages.clamp(1, 100_000);
+
+    let mut f = std::fs::File::open(path)?;
+    let mut header = vec![0u8; 1024];
+    let n = std::io::Read::read(&mut f, &mut header)?;
+    header.truncate(n);
+
+    match detect_format(&header) {
+        InputFormat::Csv => {
+            let (messages, truncated) = load_csv_limited(path, max_messages)?;
+            Ok(FileLimitedResult {
+                messages,
+                truncated,
+                total_in_file: None,
+            })
+        }
+        InputFormat::Rlog | InputFormat::CabanaRlog => {
+            let mut messages = load_cabana_rlog(path)?;
+            let total = messages.len();
+            let truncated = total > max_messages;
+            if truncated {
+                messages.truncate(max_messages);
+            }
+            Ok(FileLimitedResult {
+                messages,
+                truncated,
+                total_in_file: Some(total),
+            })
+        }
+        InputFormat::Unknown => anyhow::bail!("Unknown input format"),
     }
 }
 

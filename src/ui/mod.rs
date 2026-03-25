@@ -6,6 +6,7 @@ pub mod windows;
 pub mod dialogs;
 pub mod bit_visualizer;
 pub mod log_window;
+pub mod mcp_embedded;
 
 pub use multi_graph::{MultiSignalGraph, SignalInfo};
 pub use live_mode::{HardwareManagerWindow, LiveModeState, LiveModeAction, LiveMessageWindow, MessageSenderWindow};
@@ -15,3 +16,4 @@ pub use windows::{MessageListWindow, MessageState, MessageDirection};
 pub use dialogs::FileDialogs;
 pub use bit_visualizer::BitVisualizerWindow;
 pub use log_window::LogWindow;
+pub use mcp_embedded::EmbeddedMcpPanel;

@@ -209,6 +209,82 @@ pub fn load_csv_with_progress(
     Ok(messages)
 }
 
+/// Load at most `max` messages from CSV. If the file has more rows, `truncated` is true.
+pub fn load_csv_limited(path: &str, max: usize) -> Result<(Vec<CanMessage>, bool)> {
+    let max = max.max(1);
+    let file_path = Path::new(path);
+
+    let mut rdr = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_path(file_path)?;
+
+    let headers = rdr.headers()?;
+    let layout = detect_columns(headers)?;
+
+    let mut messages = Vec::with_capacity(max.min(10_000));
+    let mut accumulated_time_secs = 0.0;
+    let mut last_seen_time = 0.0;
+    let time_is_microseconds = matches!(&layout, CsvLayout::DriveSav { .. });
+    let base_time = Utc::now();
+    let mut records = rdr.into_records();
+
+    while messages.len() < max {
+        let Some(result) = records.next() else {
+            return Ok((messages, false));
+        };
+        let record = result.context("Failed to read CSV row")?;
+
+        let (time_relative, bus, id, data) = match &layout {
+            CsvLayout::SingleData { time_idx, bus_idx, id_idx, data_idx } => {
+                let time_val = record.get(*time_idx).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let bus = record.get(*bus_idx).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                let id = parse_can_id(record.get(*id_idx).context("Missing ID column")?)?;
+                let hex_data = record.get(*data_idx).context("Missing data column")?;
+                let data = CanMessage::parse_hex(hex_data)?;
+                (time_val, bus, id, data)
+            }
+            CsvLayout::DriveSav { time_idx, bus_idx, id_idx, len_idx, d_indices } => {
+                let time_val = record.get(*time_idx).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let bus = record.get(*bus_idx).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                let id = parse_can_id(record.get(*id_idx).context("Missing ID column")?)?;
+                let len: usize = record.get(*len_idx).and_then(|s| s.parse().ok()).unwrap_or(8).min(8);
+                let mut data = Vec::with_capacity(len);
+                for i in 0..len {
+                    if let Some(&di) = d_indices.get(i) {
+                        if let Some(hex_byte) = record.get(di) {
+                            if let Ok(b) = u8::from_str_radix(hex_byte.trim(), 16) {
+                                data.push(b);
+                            }
+                        }
+                    }
+                }
+                (time_val, bus, id, CanData::from_slice(&data))
+            }
+        };
+
+        let time_relative_secs = if time_is_microseconds {
+            time_relative / 1_000_000.0
+        } else {
+            time_relative
+        };
+
+        if time_relative_secs < last_seen_time - 0.1 {
+            accumulated_time_secs += 0.000001;
+        } else if time_relative_secs > last_seen_time {
+            accumulated_time_secs += time_relative_secs - last_seen_time;
+        }
+        last_seen_time = time_relative_secs;
+
+        let us = (accumulated_time_secs * 1_000_000.0) as i64;
+        let timestamp = base_time + chrono::Duration::microseconds(us);
+
+        messages.push(CanMessage { timestamp, bus, id, data });
+    }
+
+    let truncated = records.next().is_some();
+    Ok((messages, truncated))
+}
+
 /// Load CAN messages from a CSV file
 ///
 /// Supports flexible column formats:

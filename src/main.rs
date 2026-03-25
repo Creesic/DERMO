@@ -5,24 +5,17 @@ extern "system" {
     fn FreeConsole() -> i32;
 }
 
-mod core;
-mod decode;
-mod hardware;
-mod input;
-mod logging;
-mod playback;
-mod plugins;
-mod ui;
-
-use core::{CanMessage, DbcFile};
-use decode::SignalDecoder;
-use playback::PlaybackEngine;
-use hardware::CanManagerCollection;
-use hardware::can_manager::ManagerMessage;
-use hardware::can_interface::InterfaceType;
-use plugins::{PluginContext, PluginRegistry};
-use ui::{MessageListWindow, FileDialogs, MultiSignalGraph, HardwareManagerWindow, LiveModeAction, LiveMessageWindow, MessageSenderWindow, MessageStatsWindow, PatternAnalyzerWindow, ShortcutManager, ShortcutAction, ExportDialog, AboutDialog, BitVisualizerWindow, SignalInfo, LogWindow};
-use ui::statistics::{MessageStatistics, PatternAnalyzer};
+use dermo::core::{CanMessage, DbcFile};
+use dermo::decode::SignalDecoder;
+use dermo::playback::PlaybackEngine;
+use dermo::hardware::CanManagerCollection;
+use dermo::hardware::can_manager::ManagerMessage;
+use dermo::hardware::can_interface::InterfaceType;
+use dermo::plugins::{PluginContext, PluginRegistry};
+use dermo::mcp::{McpAppContext, McpAppContextHandle};
+use dermo::savestate::Savestate;
+use dermo::ui::{MessageListWindow, FileDialogs, MultiSignalGraph, HardwareManagerWindow, LiveModeAction, LiveMessageWindow, MessageSenderWindow, MessageStatsWindow, PatternAnalyzerWindow, ShortcutManager, ShortcutAction, ExportDialog, AboutDialog, BitVisualizerWindow, SignalInfo, LogWindow, EmbeddedMcpPanel};
+use dermo::ui::statistics::{MessageStatistics, PatternAnalyzer};
 use chrono::{DateTime, Duration, Utc};
 use imgui::{Context, FontConfig, FontSource, Condition};
 use imgui_winit_support::{HiDpiMode, WinitPlatform};
@@ -116,6 +109,10 @@ struct AppState {
     pending_messages: Option<Arc<Mutex<Vec<CanMessage>>>>,
     /// Receiver for background stats/analyzer results
     analysis_receiver: Option<Receiver<(MessageStatistics, PatternAnalyzer)>>,
+    /// Embedded MCP HTTP server (Plugins menu)
+    embedded_mcp: EmbeddedMcpPanel,
+    /// Shared snapshot for embedded MCP tools (current CAN log + DBC in memory).
+    mcp_app_context: McpAppContextHandle,
 }
 
 /// Messages for async loading
@@ -127,44 +124,6 @@ enum LoadingUpdate {
     /// Load complete (path only - messages already sent via Chunk)
     Complete(String),
     Error(String),
-}
-
-/// Savestate: snapshot of window layout, chart signals, bit visualizer quadrants, and file paths
-#[derive(Serialize, Deserialize, Default, Clone)]
-struct Savestate {
-    #[serde(default)]
-    can_file_path: Option<String>,
-    #[serde(default)]
-    dbc_file_path: Option<String>,
-    #[serde(default)]
-    chart_signals: Vec<String>,
-    /// Each quadrant: (msg_id, bus) or None for empty
-    #[serde(default)]
-    bit_visualizer_quadrants: Vec<(u32, u8)>,
-    /// Playback position 0.0-1.0
-    #[serde(default)]
-    playback_position: Option<f32>,
-    #[serde(default)]
-    show_messages: bool,
-    #[serde(default)]
-    show_charts: bool,
-    #[serde(default)]
-    show_bit_visualizer: bool,
-    #[serde(default)]
-    show_hardware_manager: bool,
-    #[serde(default)]
-    show_live_messages: bool,
-    #[serde(default)]
-    show_message_sender: bool,
-    #[serde(default)]
-    show_message_stats: bool,
-    #[serde(default)]
-    show_pattern_analyzer: bool,
-    #[serde(default)]
-    show_log: bool,
-    /// ImGui layout INI content
-    #[serde(default)]
-    layout_ini: String,
 }
 
 /// Persistent application settings
@@ -186,6 +145,14 @@ struct AppSettings {
     recent_dbc_files: Vec<String>,
     #[serde(default)]
     recent_savestates: Vec<String>,
+    #[serde(default = "default_mcp_embedded_port")]
+    mcp_embedded_port: u16,
+    #[serde(default)]
+    mcp_embedded_http_json: bool,
+}
+
+fn default_mcp_embedded_port() -> u16 {
+    8765
 }
 
 const MAX_RECENT_FILES: usize = 10;
@@ -295,7 +262,33 @@ impl AppState {
             loading_receiver: None,
             pending_messages: None,
             analysis_receiver: None,
+            embedded_mcp: EmbeddedMcpPanel::new(
+                settings.mcp_embedded_port,
+                settings.mcp_embedded_http_json,
+            ),
+            mcp_app_context: Arc::new(Mutex::new(McpAppContext::default())),
         }
+    }
+
+    /// Refresh the snapshot used by the embedded MCP server (current CAN log + DBC).
+    fn sync_mcp_app_context(&self) {
+        let mut g = self.mcp_app_context.lock().unwrap();
+        g.can_path = if self.file_loaded {
+            self.recent_can_files.first().cloned()
+        } else {
+            None
+        };
+        g.messages.clone_from(&self.messages);
+        g.dbc_path = if self.dbc_loaded {
+            self.recent_dbc_files.first().cloned()
+        } else {
+            None
+        };
+        g.dbc = if self.dbc_loaded {
+            Some(self.dbc_file.clone())
+        } else {
+            None
+        };
     }
 
     fn save_settings(&self) {
@@ -313,6 +306,8 @@ impl AppState {
             recent_can_files: self.recent_can_files.clone(),
             recent_dbc_files: self.recent_dbc_files.clone(),
             recent_savestates: self.recent_savestates.clone(),
+            mcp_embedded_port: self.embedded_mcp.port as u16,
+            mcp_embedded_http_json: self.embedded_mcp.http_json_transport,
         };
         settings.save();
     }
@@ -351,6 +346,7 @@ impl AppState {
         self.playback = PlaybackEngine::new(Vec::new());
         self.message_list.set_messages(Vec::new());
         self.file_loaded = false;
+        self.sync_mcp_app_context();
         self.pending_signal_loads.clear();
         self.charts.clear_data();
         self.charts.clear_time_range();
@@ -373,14 +369,14 @@ impl AppState {
             let tx_progress = tx_inner.clone();
             let tx_complete = tx_inner.clone();
 
-            let chunk_cb: input::ChunkCallback = Box::new(move |msgs| {
+            let chunk_cb: dermo::input::ChunkCallback = Box::new(move |msgs| {
                 let _ = tx_chunk.send(LoadingUpdate::Chunk(msgs));
             });
-            let progress_cb: Option<input::ProgressCallback> = Some(Box::new(move |current, total| {
+            let progress_cb: Option<dermo::input::ProgressCallback> = Some(Box::new(move |current, total| {
                 let _ = tx_progress.send(LoadingUpdate::Progress(current, total));
             }));
 
-            match input::load_file_streaming(&path, chunk_cb, progress_cb) {
+            match dermo::input::load_file_streaming(&path, chunk_cb, progress_cb) {
                 Ok(()) => {
                     let _ = tx_complete.send(LoadingUpdate::Complete(path));
                 }
@@ -396,6 +392,7 @@ impl AppState {
         self.playback = PlaybackEngine::new(Vec::new());
         self.message_list.set_messages(Vec::new());
         self.file_loaded = false;
+        self.sync_mcp_app_context();
         self.pending_signal_loads.clear();
         self.charts.clear_data();
         self.charts.clear_time_range();
@@ -415,7 +412,7 @@ impl AppState {
             let tx_chunk = tx.clone();
             let tx_complete = tx.clone();
 
-            match input::load_cabana_session(&folder_path) {
+            match dermo::input::load_cabana_session(&folder_path) {
                 Ok(msgs) => {
                     let _ = tx_chunk.send(LoadingUpdate::Chunk(msgs));
                     let _ = tx_complete.send(LoadingUpdate::Complete(folder_path));
@@ -508,6 +505,7 @@ impl AppState {
         } else if let (Some(first), Some(last)) = (self.messages.first(), self.messages.last()) {
             self.charts.set_data_time_range(first.timestamp, last.timestamp);
         }
+        self.sync_mcp_app_context();
     }
 
     /// Finish streaming load (all chunks received)
@@ -528,6 +526,7 @@ impl AppState {
 
         self.status_message = Some(format!("Loaded {} messages", msg_count));
         info!("Loaded {} messages", msg_count);
+        self.sync_mcp_app_context();
     }
 
     /// Process background analysis results (stats + pattern analyzer)
@@ -602,6 +601,7 @@ impl AppState {
         self.pattern_analyzer.clear();
 
         self.status_message = Some("File unloaded".to_string());
+        self.sync_mcp_app_context();
     }
 
     /// Pre-populate chart with all decoded signal data from loaded messages
@@ -726,6 +726,7 @@ impl AppState {
 
                 self.status_message = Some(format!("Loaded DBC: {} messages defined", self.dbc_file.messages.len()));
                 info!("Loaded DBC with {} messages", self.dbc_file.messages.len());
+                self.sync_mcp_app_context();
             }
             Err(e) => {
                 self.status_message = Some(format!("Failed to load DBC: {}", e));
@@ -964,7 +965,7 @@ impl AppState {
 
 fn main() {
     // Initialize logging: console (stderr), file, and in-app buffer
-    logging::init();
+    dermo::logging::init();
 
     // Install panic hook to capture panics to log file
     let default_hook = std::panic::take_hook();
@@ -1586,6 +1587,10 @@ fn main() {
                             }
                             drop(_tok);
                         }
+                        ui.separator();
+                        if ui.menu_item("MCP server…") {
+                            state.embedded_mcp.show_window = true;
+                        }
                     });
 
                     ui.menu("Help", || {
@@ -1671,7 +1676,7 @@ fn main() {
 
                     // Handle timeline actions from charts (play/pause/step)
                     if let Some(timeline_action) = state.charts.take_timeline_action() {
-                        use crate::ui::multi_graph::TimelineAction;
+                        use dermo::ui::multi_graph::TimelineAction;
                         match timeline_action {
                             TimelineAction::Play => state.playback.play(),
                             TimelineAction::Pause => state.playback.pause(),
@@ -1702,7 +1707,7 @@ fn main() {
                             info!("[DERMO] Calling can_collection.connect()...");
                             let result = rt.block_on(state.can_collection.connect(
                                 &interface,
-                                crate::hardware::can_interface::CanConfig {
+                                dermo::hardware::can_interface::CanConfig {
                                     bitrate: config.bitrate,
                                     fd_mode: false,
                                     listen_only: config.listen_only,
@@ -1718,7 +1723,7 @@ fn main() {
                                     state.hardware_manager.state_mut().add_connected_interface(
                                         bus_id,
                                         interface.clone(),
-                                        crate::hardware::can_manager::ConnectionStatus::Connecting,
+                                        dermo::hardware::can_manager::ConnectionStatus::Connecting,
                                     );
                                 }
                                 Err(e) => {
@@ -1804,7 +1809,7 @@ fn main() {
                             info!("[DERMO] Save data requested - {} messages", state.hardware_manager.state().live_messages.len());
                             // Save to CSV file
                             let live_state = state.hardware_manager.state();
-                            if let Some(path) = crate::ui::FileDialogs::export_csv_file() {
+                            if let Some(path) = dermo::ui::FileDialogs::export_csv_file() {
                                 match std::fs::File::create(&path) {
                                     Ok(mut file) => {
                                         use std::io::Write;
@@ -1905,13 +1910,13 @@ fn main() {
                 let connected_buses: Vec<u8> = state.hardware_manager.state()
                     .connected_interfaces
                     .iter()
-                    .filter(|i| matches!(i.status, hardware::can_manager::ConnectionStatus::Connected))
+                    .filter(|i| matches!(i.status, dermo::hardware::can_manager::ConnectionStatus::Connected))
                     .map(|i| i.bus_id)
                     .collect();
                 let connected_interfaces: Vec<(u8, String)> = state.hardware_manager.state()
                     .connected_interfaces
                     .iter()
-                    .filter(|i| matches!(i.status, hardware::can_manager::ConnectionStatus::Connected))
+                    .filter(|i| matches!(i.status, dermo::hardware::can_manager::ConnectionStatus::Connected))
                     .map(|i| (i.bus_id, i.interface_name.clone()))
                     .collect();
                 let is_connected = state.hardware_manager.state().is_active;
@@ -1945,7 +1950,7 @@ fn main() {
                     let start = live_state.live_messages.len().saturating_sub(discovery_count);
                     for lm in &live_state.live_messages[start..] {
                         state.plugin_message_buffer.push(ManagerMessage {
-                            message: crate::core::CanMessage {
+                            message: dermo::core::CanMessage {
                                 timestamp: lm.timestamp,
                                 bus: lm.bus,
                                 id: lm.id,
@@ -2061,6 +2066,13 @@ fn main() {
                     state.shortcut_manager.render_help(&ui, &mut state.show_shortcuts);
                 }
 
+                if state.embedded_mcp.show_window || state.embedded_mcp.running {
+                    state.sync_mcp_app_context();
+                }
+                if state.embedded_mcp.render(&ui, &rt, &state.mcp_app_context) {
+                    state.save_settings();
+                }
+
                 // Export Dialog
                 if let Some(export_request) = state.export_dialog.render(&ui) {
                     if let Some(path) = FileDialogs::export_csv_file() {
@@ -2107,6 +2119,7 @@ fn main() {
                 surface.swap_buffers(&context).expect("Failed to swap buffers");
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                state.embedded_mcp.stop();
                 state.save_settings();
                 #[cfg(target_os = "windows")]
                 unsafe { FreeConsole(); }
