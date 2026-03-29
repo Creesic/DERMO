@@ -17,11 +17,12 @@ use dermo::savestate::Savestate;
 use dermo::ui::{MessageListWindow, FileDialogs, MultiSignalGraph, HardwareManagerWindow, LiveModeAction, LiveMessageWindow, MessageSenderWindow, MessageStatsWindow, PatternAnalyzerWindow, ShortcutManager, ShortcutAction, ExportDialog, AboutDialog, BitVisualizerWindow, SignalInfo, LogWindow, EmbeddedMcpPanel, parse_signal_chart_key};
 use dermo::ui::statistics::{MessageStatistics, PatternAnalyzer};
 use chrono::{DateTime, Duration, Utc};
-use imgui::{Context, FontConfig, FontSource, Condition};
+use imgui::{Condition, Context, FontConfig, FontGlyphRanges, FontSource};
 use imgui_winit_support::{HiDpiMode, WinitPlatform};
 use winit::event::{Event, WindowEvent, KeyEvent, ElementState};
 use winit::event_loop::EventLoop;
 use winit::keyboard::{PhysicalKey, ModifiersState};
+use ttf_noto_sans::REGULAR as NOTO_SANS_REGULAR;
 use winit::window::{WindowBuilder, Icon};
 use std::collections::{HashSet, HashMap};
 
@@ -38,6 +39,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::fs;
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
+
+/// U+221E (∞) — not present in ImGui’s default Proggy font; merged from Noto Sans below.
+const INFINITY_GLYPH_RANGE: &[u32] = &[0x221E, 0x221E, 0];
 
 struct AppState {
     messages: Vec<CanMessage>,
@@ -1331,12 +1335,25 @@ fn main() {
     // Configure fonts
     let mut hidpi_factor = window.scale_factor();
     let font_size = (14.0 * hidpi_factor) as f32;
-    imgui.fonts().add_font(&[FontSource::DefaultFontData {
-        config: Some(FontConfig {
-            size_pixels: font_size,
-            ..FontConfig::default()
-        }),
-    }]);
+    // Merged ∞ is rasterized larger so it matches Proggy’s default cap height (Noto’s ∞ is visually small at 1:1).
+    let infinity_merge_size = font_size * 1.55;
+    imgui.fonts().add_font(&[
+        FontSource::DefaultFontData {
+            config: Some(FontConfig {
+                size_pixels: font_size,
+                ..FontConfig::default()
+            }),
+        },
+        FontSource::TtfData {
+            data: NOTO_SANS_REGULAR,
+            size_pixels: infinity_merge_size,
+            config: Some(FontConfig {
+                size_pixels: infinity_merge_size,
+                glyph_ranges: FontGlyphRanges::from_slice(INFINITY_GLYPH_RANGE),
+                ..FontConfig::default()
+            }),
+        },
+    ]);
     imgui.io_mut().font_global_scale = (1.0 / hidpi_factor) as f32;
 
     // Set up platform and renderer
@@ -1897,6 +1914,10 @@ fn main() {
                                 ui,
                                 current_time,
                                 state.playback.is_playing(),
+                                state.playback.speed(),
+                                state.playback.chart_loop_enabled(),
+                                state.playback.chart_loop_start(),
+                                state.playback.chart_loop_end(),
                                 if state.dbc_loaded {
                                     Some(&state.dbc_file)
                                 } else {
@@ -1916,14 +1937,29 @@ fn main() {
                         }
                     }
 
-                    // Handle timeline actions from charts (play/pause/step)
+                    // Handle timeline actions from charts (play/pause/speed)
                     if let Some(timeline_action) = state.charts.take_timeline_action() {
                         use dermo::ui::multi_graph::TimelineAction;
                         match timeline_action {
                             TimelineAction::Play => state.playback.play(),
                             TimelineAction::Pause => state.playback.pause(),
-                            TimelineAction::StepBack => state.playback.step_back(),
-                            TimelineAction::StepForward => state.playback.step_forward(),
+                            TimelineAction::SetPlaybackSpeed(s) => state.playback.set_speed(s),
+                            TimelineAction::SetChartLoopEnabled(v) => {
+                                state.playback.set_chart_loop_enabled(v);
+                            }
+                            TimelineAction::MarkChartLoopStart => {
+                                if let Some(t) = state.playback.current_time() {
+                                    state.playback.set_chart_loop_start(t);
+                                }
+                            }
+                            TimelineAction::MarkChartLoopEnd => {
+                                if let Some(t) = state.playback.current_time() {
+                                    state.playback.set_chart_loop_end(t);
+                                }
+                            }
+                            TimelineAction::ClearChartLoopRange => {
+                                state.playback.clear_chart_loop_range();
+                            }
                             TimelineAction::None => {}
                         }
                     }

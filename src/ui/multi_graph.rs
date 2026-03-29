@@ -23,6 +23,32 @@ fn raw_to_primary_axis_time(raw: DateTime<Utc>, align: Duration) -> DateTime<Utc
     raw + align
 }
 
+/// Presets for chart playback speed (engine clamps to 0.05–10×).
+const CHART_PLAYBACK_SPEED_PRESETS: &[f64] =
+    &[0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 10.0];
+
+fn format_playback_speed_short(speed: f64) -> String {
+    if (speed - speed.round()).abs() < 1e-6 {
+        format!("{}", speed as i64)
+    } else if (speed * 10.0 - (speed * 10.0).round()).abs() < 1e-6 {
+        format!("{:.1}", speed)
+    } else {
+        format!("{:.2}", speed)
+    }
+}
+
+/// True when a Charts toolbar popup is open (avoids scrubbing/slider dragging stealing clicks).
+fn chart_toolbar_popup_open() -> bool {
+    unsafe {
+        let shared = CString::new("shared_y_popup").unwrap();
+        let speed = CString::new("chart_playback_speed_popup").unwrap();
+        let chart_loop = CString::new("chart_loop_popup").unwrap();
+        imgui::sys::igIsPopupOpen_Str(shared.as_ptr(), 0)
+            || imgui::sys::igIsPopupOpen_Str(speed.as_ptr(), 0)
+            || imgui::sys::igIsPopupOpen_Str(chart_loop.as_ptr(), 0)
+    }
+}
+
 /// Same decoded label as the bit visualizer's blue column: VAL_ enum text, or physical + unit.
 fn dbc_decoded_label_like_bitviz(dbc: &DbcFile, msg_id: u32, signal_name: &str, raw_i64: i64) -> Option<String> {
     let msg = dbc.get_message(msg_id)?;
@@ -260,8 +286,11 @@ pub enum TimelineAction {
     None,
     Play,
     Pause,
-    StepForward,
-    StepBack,
+    SetPlaybackSpeed(f64),
+    SetChartLoopEnabled(bool),
+    MarkChartLoopStart,
+    MarkChartLoopEnd,
+    ClearChartLoopRange,
 }
 
 /// Charts panel with signal picker - Cabana-style
@@ -536,7 +565,17 @@ impl MultiSignalGraph {
     /// Render the charts panel
     /// Shows a sliding time window around current_time.
     /// `dbc` is used to show the same decoded value text as the bit visualizer (enum / physical + unit).
-    pub fn render(&mut self, ui: &Ui, current_time: Option<DateTime<Utc>>, _is_playing: bool, dbc: Option<&DbcFile>) {
+    pub fn render(
+        &mut self,
+        ui: &Ui,
+        current_time: Option<DateTime<Utc>>,
+        _is_playing: bool,
+        playback_speed: f64,
+        chart_loop_enabled: bool,
+        chart_loop_start: Option<DateTime<Utc>>,
+        chart_loop_end: Option<DateTime<Utc>>,
+        dbc: Option<&DbcFile>,
+    ) {
         // Toolbar: +, Shared Y, Play controls, Timeline slider, Window slider — all on one row
         if ui.small_button("+") {
             self.show_signal_picker = !self.show_signal_picker;
@@ -572,29 +611,91 @@ impl MultiSignalGraph {
                 ui.text_colored([0.5, 0.5, 0.5, 1.0], "  (no signals charted)");
             }
         }
-        ui.same_line();
-        ui.text("    ");
-        ui.same_line();
-        if ui.small_button("<<") {
-            self.timeline_action = Some(TimelineAction::StepBack);
-        }
-        ui.same_line();
+        ui.same_line_with_spacing(0.0, 6.0);
         if ui.small_button(if _is_playing { "||" } else { ">" }) {
             self.timeline_action = Some(if _is_playing { TimelineAction::Pause } else { TimelineAction::Play });
         }
         ui.same_line();
-        if ui.small_button(">>") {
-            self.timeline_action = Some(TimelineAction::StepForward);
+        let speed_btn = format!("{}x###chart_speed_btn", format_playback_speed_short(playback_speed));
+        if ui.small_button(&speed_btn) {
+            ui.open_popup("chart_playback_speed_popup");
+        }
+        if let Some(_popup) = ui.begin_popup("chart_playback_speed_popup") {
+            ui.text("Playback speed");
+            ui.separator();
+            for &s in CHART_PLAYBACK_SPEED_PRESETS {
+                let row = format!("{}x", format_playback_speed_short(s));
+                let selected = (playback_speed - s).abs() < 1e-5;
+                if ui.selectable_config(&row).selected(selected).build() {
+                    self.timeline_action = Some(TimelineAction::SetPlaybackSpeed(s));
+                    ui.close_current_popup();
+                }
+            }
         }
         ui.same_line();
-        ui.text("    ");
+        let loop_range_ok = match (chart_loop_start, chart_loop_end) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        };
+        if ui.small_button("∞###chart_loop_btn") {
+            ui.open_popup("chart_loop_popup");
+        }
+        if let Some(_popup) = ui.begin_popup("chart_loop_popup") {
+            ui.text("Loop playback between two times (set from playhead).");
+            ui.separator();
+            let mut loop_on = chart_loop_enabled;
+            if ui.checkbox("Loop active", &mut loop_on) {
+                self.timeline_action = Some(TimelineAction::SetChartLoopEnabled(loop_on));
+            }
+            if !loop_range_ok {
+                ui.text_disabled("Set both start and end (playhead + buttons below).");
+            }
+            if ui.small_button("Set loop start at playhead") {
+                self.timeline_action = Some(TimelineAction::MarkChartLoopStart);
+            }
+            ui.same_line();
+            if ui.small_button("Set loop end at playhead") {
+                self.timeline_action = Some(TimelineAction::MarkChartLoopEnd);
+            }
+            if ui.small_button("Clear loop range") {
+                self.timeline_action = Some(TimelineAction::ClearChartLoopRange);
+            }
+            match (chart_loop_start, chart_loop_end, self.data_start_time) {
+                (Some(s), Some(e), Some(ds)) if s < e => {
+                    ui.text(format!(
+                        "Range: {:.2}s → {:.2}s (span {:.2}s)",
+                        (s - ds).num_milliseconds() as f64 / 1000.0,
+                        (e - ds).num_milliseconds() as f64 / 1000.0,
+                        (e - s).num_milliseconds() as f64 / 1000.0,
+                    ));
+                }
+                (Some(s), Some(e), None) if s < e => {
+                    ui.text(format!(
+                        "Span {:.2}s (absolute range)",
+                        (e - s).num_milliseconds() as f64 / 1000.0,
+                    ));
+                }
+                (Some(s), Some(e), Some(ds)) => {
+                    ui.text_colored([0.8, 0.5, 0.3, 1.0], "Start and end out of order — use Clear or set again.");
+                    ui.text(format!(
+                        "(start {:.2}s, end {:.2}s from log 0)",
+                        (s - ds).num_milliseconds() as f64 / 1000.0,
+                        (e - ds).num_milliseconds() as f64 / 1000.0,
+                    ));
+                }
+                (Some(_), Some(_), None) => {
+                    ui.text_colored([0.8, 0.5, 0.3, 1.0], "Start and end out of order — use Clear or set again.");
+                }
+                _ => ui.text_disabled("No range set yet."),
+            }
+        }
+        ui.same_line_with_spacing(0.0, 10.0);
 
         // Sliders on same row — only show when we have data (CSV loaded)
         if let (Some(_data_start), Some(_data_end)) = (self.data_start_time, self.data_end_time) {
             // Remaining width on this row (same coordinate system as the graph below). Do not mix
             // last-frame full width with current cursor — that breaks after dock/resize and mis-sizes
             // the child vs. the actual Charts window.
-            ui.same_line();
             let avail = (ui.content_region_avail()[0] - 8.0).max(10.0);
             let timeline_width = avail * 0.70;
             let window_width = avail * 0.30;
@@ -614,7 +715,17 @@ impl MultiSignalGraph {
                                 let current_offset = (ct - data_start).num_seconds() as f32;
                                 let timeline_pos = (current_offset / total_duration_secs).clamp(0.0, 1.0);
 
-                                if let Some(new_pos) = self.timeline_slider_widget(ui, "##timeline_slider", timeline_pos, total_duration_secs, timeline_width) {
+                                if let Some(new_pos) = self.timeline_slider_widget(
+                                    ui,
+                                    "##timeline_slider",
+                                    timeline_pos,
+                                    total_duration_secs,
+                                    timeline_width,
+                                    data_start,
+                                    chart_loop_start,
+                                    chart_loop_end,
+                                    chart_loop_enabled,
+                                ) {
                                     let new_offset = new_pos * total_duration_secs;
                                     let target_time = data_start + Duration::seconds(new_offset as i64);
                                     let seek_offset_secs = (target_time - ct).num_milliseconds() as f32 / 1000.0;
@@ -850,6 +961,34 @@ impl MultiSignalGraph {
             }
         }
 
+        // Loop start/end markers (dashed) while bounds are set; only when inside the visible window
+        if let Some(t) = chart_loop_start {
+            if t >= time_start && t <= time_end {
+                let x = self.time_to_x(t, time_start, time_end, pos_min, pos_max);
+                Self::draw_dashed_vertical_line(
+                    &draw_list,
+                    x,
+                    pos_min[1],
+                    pos_max[1],
+                    [0.45, 0.82, 0.55, 0.5],
+                    1.25,
+                );
+            }
+        }
+        if let Some(t) = chart_loop_end {
+            if t >= time_start && t <= time_end {
+                let x = self.time_to_x(t, time_start, time_end, pos_min, pos_max);
+                Self::draw_dashed_vertical_line(
+                    &draw_list,
+                    x,
+                    pos_min[1],
+                    pos_max[1],
+                    [0.62, 0.52, 0.92, 0.5],
+                    1.25,
+                );
+            }
+        }
+
         // Current time indicator - show at position within the full data range
         if let Some(ct) = current_time {
             if ct >= time_start && ct <= time_end {
@@ -876,11 +1015,8 @@ impl MultiSignalGraph {
         ui.dummy(size);
 
         // Handle chart scrubbing - check if mouse is in the chart area
-        // Skip interaction when Shared Y popup is open (clicks would scrub instead of toggling)
-        let shared_y_popup_open = {
-            let id = CString::new("shared_y_popup").unwrap();
-            unsafe { imgui::sys::igIsPopupOpen_Str(id.as_ptr(), 0) }
-        };
+        // Skip interaction when a toolbar popup is open (clicks would scrub instead of toggling)
+        let shared_y_popup_open = chart_toolbar_popup_open();
         let mouse_pos = ui.io().mouse_pos;
         let is_in_chart = mouse_pos[0] >= pos_min[0] && mouse_pos[0] <= pos_max[0] &&
                           mouse_pos[1] >= pos_min[1] && mouse_pos[1] <= pos_max[1];
@@ -1243,7 +1379,18 @@ impl MultiSignalGraph {
 
     /// Custom timeline slider widget with full width and time label inside
     /// Returns the new position (0-1) if changed, None otherwise
-    fn timeline_slider_widget(&mut self, ui: &Ui, label: &str, current_pos: f32, total_duration_secs: f32, width: f32) -> Option<f32> {
+    fn timeline_slider_widget(
+        &mut self,
+        ui: &Ui,
+        label: &str,
+        current_pos: f32,
+        total_duration_secs: f32,
+        width: f32,
+        data_start: DateTime<Utc>,
+        chart_loop_start: Option<DateTime<Utc>>,
+        chart_loop_end: Option<DateTime<Utc>>,
+        chart_loop_enabled: bool,
+    ) -> Option<f32> {
         let id = ui.push_id(label);
         let draw_list = ui.get_window_draw_list();
         let style = ui.clone_style();
@@ -1261,6 +1408,26 @@ impl MultiSignalGraph {
         draw_list.add_rect(bg_min, bg_max, style.colors[imgui::StyleColor::Border as usize])
             .rounding(4.0).build();
 
+        if let (Some(ls), Some(le)) = (chart_loop_start, chart_loop_end) {
+            if ls < le {
+                let denom_ms = (total_duration_secs * 1000.0).max(1.0);
+                let t0 = ((ls - data_start).num_milliseconds() as f32 / denom_ms).clamp(0.0, 1.0);
+                let t1 = ((le - data_start).num_milliseconds() as f32 / denom_ms).clamp(0.0, 1.0);
+                let x0 = bg_min[0] + t0 * (bg_max[0] - bg_min[0]);
+                let x1 = bg_min[0] + t1 * (bg_max[0] - bg_min[0]);
+                let col = if chart_loop_enabled {
+                    [0.45, 0.35, 0.65, 0.5]
+                } else {
+                    [0.4, 0.4, 0.45, 0.28]
+                };
+                draw_list
+                    .add_rect([x0, bg_min[1]], [x1, bg_max[1]], col)
+                    .filled(true)
+                    .rounding(2.0)
+                    .build();
+            }
+        }
+
         // Calculate grab position
         let grab_x = bg_min[0] + current_pos * (bg_max[0] - bg_min[0]);
         let grab_min = [grab_x - grab_size / 2.0, bg_min[1] + 2.0];
@@ -1269,11 +1436,8 @@ impl MultiSignalGraph {
         // Reserve space (using dummy, but we'll track mouse state manually)
         ui.dummy([width, height]);
 
-        // Get mouse state - skip when Shared Y popup is open
-        let shared_y_popup_open = {
-            let id = CString::new("shared_y_popup").unwrap();
-            unsafe { imgui::sys::igIsPopupOpen_Str(id.as_ptr(), 0) }
-        };
+        // Get mouse state - skip when a toolbar popup is open
+        let shared_y_popup_open = chart_toolbar_popup_open();
         let mouse_pos = ui.io().mouse_pos;
         let is_hovered = mouse_pos[0] >= bg_min[0] && mouse_pos[0] <= bg_max[0] &&
                           mouse_pos[1] >= bg_min[1] && mouse_pos[1] <= bg_max[1];
@@ -1354,10 +1518,7 @@ impl MultiSignalGraph {
 
         ui.dummy([width, height]);
 
-        let shared_y_popup_open = {
-            let id = CString::new("shared_y_popup").unwrap();
-            unsafe { imgui::sys::igIsPopupOpen_Str(id.as_ptr(), 0) }
-        };
+        let shared_y_popup_open = chart_toolbar_popup_open();
         let mouse_pos = ui.io().mouse_pos;
         let is_hovered = mouse_pos[0] >= bg_min[0] && mouse_pos[0] <= bg_max[0] &&
                           mouse_pos[1] >= bg_min[1] && mouse_pos[1] <= bg_max[1];
@@ -1441,11 +1602,8 @@ impl MultiSignalGraph {
         let grab_min = [grab_x - grab_size / 2.0, bg_min[1] + 2.0];
         let grab_max = [grab_x + grab_size / 2.0, bg_max[1] - 2.0];
 
-        // Check interaction state - skip when Shared Y popup is open (prevents zoom reset on checkbox click)
-        let shared_y_popup_open = {
-            let id = CString::new("shared_y_popup").unwrap();
-            unsafe { imgui::sys::igIsPopupOpen_Str(id.as_ptr(), 0) }
-        };
+        // Check interaction state - skip when a toolbar popup is open (prevents zoom reset on checkbox click)
+        let shared_y_popup_open = chart_toolbar_popup_open();
         let mouse_pos = ui.io().mouse_pos;
         let is_hovered = mouse_pos[0] >= bg_min[0] && mouse_pos[0] <= bg_max[0] &&
                           mouse_pos[1] >= bg_min[1] && mouse_pos[1] <= bg_max[1];
@@ -1831,6 +1989,27 @@ impl MultiSignalGraph {
         let elapsed = (time - time_start).num_milliseconds() as f64;
         let normalized = (elapsed / total_duration).clamp(0.0, 1.0);
         pos_min[0] + (normalized as f32) * (pos_max[0] - pos_min[0])
+    }
+
+    fn draw_dashed_vertical_line(
+        draw_list: &imgui::DrawListMut,
+        x: f32,
+        y_min: f32,
+        y_max: f32,
+        color: [f32; 4],
+        thickness: f32,
+    ) {
+        const DASH: f32 = 5.0;
+        const GAP: f32 = 4.0;
+        let mut y = y_min;
+        while y < y_max {
+            let y1 = (y + DASH).min(y_max);
+            draw_list
+                .add_line([x, y], [x, y1], color)
+                .thickness(thickness)
+                .build();
+            y = y1 + GAP;
+        }
     }
 }
 

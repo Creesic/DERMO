@@ -41,6 +41,9 @@ impl PlaybackEngine {
             config: PlaybackConfig {
                 speed: 1.0,
                 loop_playback: false,
+                chart_loop_enabled: false,
+                chart_loop_start: None,
+                chart_loop_end: None,
             },
             state: PlaybackState::Stopped,
             current_position: 0,
@@ -71,13 +74,78 @@ impl PlaybackEngine {
 
     /// Set playback speed
     pub fn set_speed(&mut self, speed: f64) {
-        self.config.speed = speed.max(0.1).min(10.0);
+        self.config.speed = speed.max(0.05).min(10.0);
         self.virtual_start_time = None; // Reset timing when speed changes
     }
 
     /// Get current playback speed
     pub fn speed(&self) -> f64 {
         self.config.speed
+    }
+
+    pub fn chart_loop_enabled(&self) -> bool {
+        self.config.chart_loop_enabled
+    }
+
+    pub fn set_chart_loop_enabled(&mut self, enabled: bool) {
+        self.config.chart_loop_enabled = enabled;
+    }
+
+    pub fn chart_loop_start(&self) -> Option<DateTime<Utc>> {
+        self.config.chart_loop_start
+    }
+
+    pub fn chart_loop_end(&self) -> Option<DateTime<Utc>> {
+        self.config.chart_loop_end
+    }
+
+    /// Set loop start from playhead; normalizes so start < end when both are set.
+    pub fn set_chart_loop_start(&mut self, time: DateTime<Utc>) {
+        self.config.chart_loop_start = Some(time);
+        self.normalize_chart_loop_bounds();
+    }
+
+    /// Set loop end from playhead; normalizes so start < end when both are set.
+    pub fn set_chart_loop_end(&mut self, time: DateTime<Utc>) {
+        self.config.chart_loop_end = Some(time);
+        self.normalize_chart_loop_bounds();
+    }
+
+    /// Clear loop range (does not change `chart_loop_enabled`).
+    pub fn clear_chart_loop_range(&mut self) {
+        self.config.chart_loop_start = None;
+        self.config.chart_loop_end = None;
+    }
+
+    fn normalize_chart_loop_bounds(&mut self) {
+        let (Some(a), Some(b)) = (self.config.chart_loop_start, self.config.chart_loop_end) else {
+            return;
+        };
+        if a <= b {
+            return;
+        }
+        self.config.chart_loop_start = Some(b);
+        self.config.chart_loop_end = Some(a);
+    }
+
+    fn chart_loop_wrap_ready(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        if !self.config.chart_loop_enabled {
+            return None;
+        }
+        let (Some(ls), Some(le)) = (self.config.chart_loop_start, self.config.chart_loop_end) else {
+            return None;
+        };
+        if ls >= le {
+            return None;
+        }
+        Some((ls, le))
+    }
+
+    fn apply_chart_loop_wrap(&mut self, loop_start: DateTime<Utc>) {
+        self.seek_to_time(Some(loop_start));
+        self.state = PlaybackState::Playing;
+        self.real_start_time = Some(loop_start);
+        self.virtual_start_time = Some(Instant::now());
     }
 
     /// Start/resume playback
@@ -209,6 +277,13 @@ impl PlaybackEngine {
             if let Some(real_start) = self.real_start_time {
                 let target_time = real_start + scaled_elapsed;
 
+                if let Some((loop_start, loop_end)) = self.chart_loop_wrap_ready() {
+                    if target_time >= loop_end {
+                        self.apply_chart_loop_wrap(loop_start);
+                        return;
+                    }
+                }
+
                 // Find new position based on target time
                 let new_pos = self.messages
                     .binary_search_by(|msg| msg.timestamp.cmp(&target_time))
@@ -218,7 +293,9 @@ impl PlaybackEngine {
 
                 // Check if we've reached the end
                 if self.current_position >= self.messages.len() {
-                    if self.config.loop_playback {
+                    if let Some((loop_start, _)) = self.chart_loop_wrap_ready() {
+                        self.apply_chart_loop_wrap(loop_start);
+                    } else if self.config.loop_playback {
                         self.seek_to_time(self.start_time());
                     } else {
                         self.state = PlaybackState::Stopped;

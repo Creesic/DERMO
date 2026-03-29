@@ -18,4 +18,8 @@ pub enum PlaybackState {
 pub struct PlaybackConfig {
     pub speed: f64,  // 1.0 = real-time, 2.0 = 2x speed
     pub loop_playback: bool,
+    /// When true and both bounds are set with start < end, playback jumps back to start when time reaches end.
+    pub chart_loop_enabled: bool,
+    pub chart_loop_start: Option<DateTime<Utc>>,
+    pub chart_loop_end: Option<DateTime<Utc>>,
 }
