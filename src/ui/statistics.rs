@@ -1,5 +1,5 @@
-use imgui::{Condition, Ui, TreeNodeFlags};
-use crate::core::CanMessage;
+﻿use imgui::{Condition, Ui, TreeNodeFlags};
+use crate::core::FrMessage;
 use std::collections::HashMap;
 
 /// Message statistics calculator
@@ -39,7 +39,7 @@ impl MessageStatistics {
     }
 
     /// Analyze a list of messages
-    pub fn analyze(&mut self, messages: &[CanMessage]) {
+    pub fn analyze(&mut self, messages: &[FrMessage]) {
         self.clear();
 
         if messages.is_empty() {
@@ -159,7 +159,7 @@ impl MessageStatsWindow {
         }
     }
 
-    pub fn update(&mut self, messages: &[CanMessage]) {
+    pub fn update(&mut self, messages: &[FrMessage]) {
         self.stats.analyze(messages);
     }
 
@@ -289,10 +289,10 @@ impl PatternAnalyzer {
         }
     }
 
-    pub fn analyze(&mut self, messages: &[CanMessage]) {
+    pub fn analyze(&mut self, messages: &[FrMessage]) {
         self.patterns.clear();
 
-        let mut by_id: HashMap<u32, Vec<&CanMessage>> = HashMap::new();
+        let mut by_id: HashMap<u32, Vec<&FrMessage>> = HashMap::new();
         for msg in messages {
             by_id.entry(msg.id).or_default().push(msg);
         }
@@ -373,7 +373,7 @@ impl PatternAnalyzerWindow {
         }
     }
 
-    pub fn analyze(&mut self, messages: &[CanMessage]) {
+    pub fn analyze(&mut self, messages: &[FrMessage]) {
         self.analyzer.analyze(messages);
     }
 
@@ -399,8 +399,8 @@ impl PatternAnalyzerWindow {
 
     /// Render content without window wrapper - for embedding in workspace
     pub fn render_content(&mut self, ui: &Ui) {
-        ui.text("Analyze byte patterns in CAN messages");
-        ui.text("Helps identify signal boundaries in unknown DBC files");
+        ui.text("Analyze byte patterns in FlexRay frames");
+        ui.text("Helps identify signal boundaries in unknown cluster files");
         ui.separator();
 
         // ID selection

@@ -1,6 +1,6 @@
-use imgui::{Condition, StyleColor, Ui};
-use crate::hardware::can_interface::{CanConfig, CanStatus, InterfaceType};
-use crate::hardware::can_manager::ConnectionStatus;
+﻿use imgui::{Condition, StyleColor, Ui};
+use crate::hardware::flexray_interface::{FlexRayConfig, InterfaceType};
+use crate::hardware::flexray_manager::ConnectionStatus;
 use chrono::{Utc, Timelike};
 
 /// Live mode state for hardware interface management
@@ -14,7 +14,7 @@ pub struct LiveModeState {
     /// Available interfaces
     pub available_interfaces: Vec<InterfaceInfoUI>,
     /// Connection configuration
-    pub config: LiveCanConfig,
+    pub config: LiveFlexRayConfig,
     /// Connection status message
     pub status_message: String,
     /// Statistics
@@ -55,20 +55,27 @@ pub struct InterfaceInfoUI {
     pub available: bool,
 }
 
-/// Live CAN configuration
+/// FlexTera USB-UART configuration
 #[derive(Clone, Debug)]
-pub struct LiveCanConfig {
-    pub bitrate: u32,
-    pub listen_only: bool,
+pub struct LiveFlexRayConfig {
+    pub baud_rate: u32,
     pub auto_start: bool,
 }
 
-impl Default for LiveCanConfig {
+impl Default for LiveFlexRayConfig {
     fn default() -> Self {
+        let cfg = FlexRayConfig::default();
         Self {
-            bitrate: 500_000,
-            listen_only: false,
+            baud_rate: cfg.baud_rate,
             auto_start: true,
+        }
+    }
+}
+
+impl LiveFlexRayConfig {
+    pub fn to_flexray_config(&self) -> FlexRayConfig {
+        FlexRayConfig {
+            baud_rate: self.baud_rate,
         }
     }
 }
@@ -99,7 +106,7 @@ impl LiveModeState {
             is_recording: false,
             selected_interface: None,
             available_interfaces: Vec::new(),
-            config: LiveCanConfig::default(),
+            config: LiveFlexRayConfig::default(),
             status_message: String::new(),
             stats: LiveStats::default(),
             live_messages: Vec::new(),
@@ -113,14 +120,14 @@ impl LiveModeState {
     /// Refresh the list of available interfaces
     pub fn refresh_interfaces(&mut self) {
         // Get serial ports
-        let serial_ports = crate::hardware::serial_can::SerialCanInterface::list_serial_ports();
+        let serial_ports = crate::hardware::serial_flextera::SerialFlexteraInterface::list_serial_ports();
 
         self.available_interfaces = serial_ports
             .into_iter()
             .map(|name| InterfaceInfoUI {
                 name: name.clone(),
                 interface_type: InterfaceType::Serial,
-                description: format!("Serial: {}", name),
+                description: format!("FlexTeraRay passive capture: {}", name),
                 available: true,
             })
             .collect();
@@ -258,8 +265,8 @@ impl LiveModeState {
         self.update_active_status();
     }
 
-    /// Update interface stats from CanManagerCollection
-    pub fn sync_interface_stats(&mut self, stats: &[crate::hardware::can_collection::InterfaceStats]) {
+    /// Update interface stats from FlexRayManagerCollection
+    pub fn sync_interface_stats(&mut self, stats: &[crate::hardware::flexray_collection::InterfaceStats]) {
         for stat in stats {
             self.update_interface_stats(stat.bus_id, stat.messages_received, stat.errors);
             self.update_interface_status(stat.bus_id, stat.status);
@@ -297,7 +304,7 @@ impl HardwareManagerWindow {
         state.refresh_interfaces();
 
         Self {
-            bitrate_input: "500000".to_string(),
+            bitrate_input: state.config.baud_rate.to_string(),
             state,
             show_config: true,
         }
@@ -417,9 +424,7 @@ impl HardwareManagerWindow {
 
                 let type_icon = match iface.interface_type {
                     InterfaceType::Serial => "[USB]",
-                    InterfaceType::SocketCan => "[SOC]",
                     InterfaceType::Virtual => "[SIM]",
-                    _ => "[???]",
                 };
 
                 let label = format!("{} {}", type_icon, iface.name);
@@ -444,35 +449,26 @@ impl HardwareManagerWindow {
 
         // Configuration
         if ui.collapsing_header("Configuration", imgui::TreeNodeFlags::empty()) {
-            // Bitrate
-            ui.text("Bitrate:");
+            ui.text("UART baud:");
             ui.same_line();
-            ui.input_text("##bitrate", &mut self.bitrate_input).build();
+            ui.input_text("##baud", &mut self.bitrate_input).build();
             if let Ok(val) = self.bitrate_input.parse::<u32>() {
-                self.state.config.bitrate = val;
+                self.state.config.baud_rate = val;
             }
-
-            // Common bitrates
             ui.text("Presets:");
             ui.same_line();
-            for &preset in &[125_000, 250_000, 500_000, 1_000_000] {
-                if ui.small_button(&format!("{}", preset / 1000)) {
-                    self.state.config.bitrate = preset;
+            for &preset in &[115_200, 230_400, 460_800, 921_600] {
+                if ui.small_button(&format!("{}", preset)) {
+                    self.state.config.baud_rate = preset;
                     self.bitrate_input = preset.to_string();
                 }
                 ui.same_line();
             }
             ui.new_line();
-
-            // Listen only mode
-            ui.checkbox("Listen Only Mode", &mut self.state.config.listen_only);
-            if ui.is_item_hovered() {
-                ui.tooltip(|| {
-                    ui.text("When enabled, only receives messages without transmitting");
-                });
-            }
-
-            // Auto-start
+            ui.text_wrapped(
+                "Current FlexTeraRay sniffer firmware reports slot, channel, cycle, header metadata, and up to eight payload words. Live hardware access is receive-only; DERMO cannot transmit or pulse PORST.",
+            );
+            ui.new_line();
             ui.checkbox("Auto-start Capture", &mut self.state.config.auto_start);
         }
 
@@ -578,17 +574,13 @@ pub enum LiveModeAction {
     None,
     Connect {
         interface: String,
-        config: LiveCanConfig,
+        config: LiveFlexRayConfig,
     },
     Disconnect,
     DisconnectBus {
         bus_id: u8,
     },
     DisconnectAll,
-    SendMessage {
-        id: u32,
-        data: Vec<u8>,
-    },
     StartRecording,
     StopRecording,
     SaveData,
@@ -691,85 +683,31 @@ impl Default for LiveMessageWindow {
     }
 }
 
-/// Message sender window
-pub struct MessageSenderWindow {
-    id_input: String,
-    data_input: String,
-    last_error: Option<String>,
-}
+/// Placeholder for the deliberately disabled live transmitter.
+pub struct MessageSenderWindow;
 
 impl MessageSenderWindow {
     pub fn new() -> Self {
-        Self {
-            id_input: "0x000".to_string(),
-            data_input: "00 00 00 00 00 00 00 00".to_string(),
-            last_error: None,
-        }
+        Self
     }
 
-    pub fn render(&mut self, ui: &Ui, is_connected: bool, is_open: &mut bool) -> Option<(u32, Vec<u8>)> {
-        let mut result = None;
-
+    pub fn render(
+        &mut self,
+        ui: &Ui,
+        _is_connected: bool,
+        is_open: &mut bool,
+    ) -> Option<(u32, Vec<u8>)> {
         ui.window("Send Message")
             .size([300.0, 180.0], Condition::FirstUseEver)
             .position([780.0, 30.0], Condition::FirstUseEver)
             .opened(is_open)
             .build(|| {
-                result = self.render_content(ui, is_connected);
+                ui.text_colored([1.0, 0.7, 0.0, 1.0], "Transmission disabled");
+                ui.separator();
+                ui.text_wrapped(
+                    "The current FlexTeraRay integration is passive-only. No live serial write or PORST command is available in DERMOflexray.",
+                );
             });
-
-        result
-    }
-
-    /// Render content without window wrapper - for embedding in workspace
-    pub fn render_content(&mut self, ui: &Ui, is_connected: bool) -> Option<(u32, Vec<u8>)> {
-        if !is_connected {
-            ui.text_colored([1.0, 0.5, 0.0, 1.0], "Not connected to CAN interface");
-            return None;
-        }
-
-        ui.text("CAN ID (hex):");
-        ui.same_line();
-        ui.input_text("##id", &mut self.id_input)
-            .hint("0x123 or 123")
-            .build();
-
-        ui.text("Data (hex):");
-        ui.same_line();
-        ui.input_text("##data", &mut self.data_input)
-            .hint("01 02 03 04 05 06 07 08")
-            .build();
-
-        if let Some(ref err) = self.last_error {
-            ui.text_colored([1.0, 0.3, 0.3, 1.0], err);
-        }
-
-        if ui.button("Send") {
-            // Parse ID
-            let id_str = self.id_input.trim_start_matches("0x").trim_start_matches("0X");
-            let id = match u32::from_str_radix(id_str, 16) {
-                Ok(v) if v <= 0x7FF || (v <= 0x1FFFFFFF) => v,
-                _ => {
-                    self.last_error = Some("Invalid CAN ID".to_string());
-                    return None;
-                }
-            };
-
-            // Parse data
-            let data: Vec<u8> = self.data_input
-                .split_whitespace()
-                .filter_map(|s| u8::from_str_radix(s, 16).ok())
-                .collect();
-
-            if data.is_empty() || data.len() > 8 {
-                self.last_error = Some("Data must be 1-8 bytes".to_string());
-                return None;
-            }
-
-            self.last_error = None;
-            return Some((id, data));
-        }
-
         None
     }
 }

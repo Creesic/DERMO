@@ -1,8 +1,16 @@
-use imgui::{Condition, StyleColor, Ui};
+﻿use imgui::{Condition, StyleColor, Ui};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use crate::core::CanMessage;
-use crate::core::dbc::DbcFile;
+use crate::core::FrMessage;
+use crate::core::cluster::{frame_key_channel, frame_key_slot, ClusterFile};
+
+const FREQUENCY_WINDOW_SIZE: usize = 10;
+const FREQUENCY_GAP_MIN_SAMPLES: usize = 3;
+const FREQUENCY_GAP_MULTIPLIER: f64 = 5.0;
+
+fn flexray_channel_label(ch: u8) -> &'static str {
+    if ch == 0 { "A" } else { "B" }
+}
 
 /// Direction: RX (received) or TX (sent)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -11,7 +19,7 @@ pub enum MessageDirection {
     Tx,
 }
 
-/// State tracking for a single CAN message ID on a specific bus
+/// State tracking for a single FlexRay slot + channel on a specific bus
 #[derive(Clone, Debug)]
 pub struct MessageState {
     pub id: u32,
@@ -25,11 +33,13 @@ pub struct MessageState {
     pub last_timestamp: f64,
     pub last_update: Instant,
     // For frequency calculation
-    freq_samples: Vec<f64>,
+    freq_intervals: Vec<f64>,
 }
 
 impl MessageState {
     pub fn new(id: u32, bus: u8, direction: MessageDirection) -> Self {
+        let slot = frame_key_slot(id);
+        let ch_label = flexray_channel_label(frame_key_channel(id));
         let suffix = match direction {
             MessageDirection::Rx => "",
             MessageDirection::Tx => " (TX)",
@@ -38,18 +48,18 @@ impl MessageState {
             id,
             bus,
             direction,
-            name: format!("MSG_0x{:03X}{}", id, suffix),
+            name: format!("FR_Slot{}_Ch{}{}", slot, ch_label, suffix),
             data: Vec::new(),
             byte_colors: Vec::new(),
             count: 0,
             freq: 0.0,
             last_timestamp: 0.0,
             last_update: Instant::now(),
-            freq_samples: Vec::with_capacity(10),
+            freq_intervals: Vec::with_capacity(FREQUENCY_WINDOW_SIZE),
         }
     }
 
-    pub fn update(&mut self, msg: &CanMessage, msg_name: Option<&str>) {
+    pub fn update(&mut self, msg: &FrMessage, msg_name: Option<&str>) {
         // Update name if provided (DBC names override default names)
         if let Some(name) = msg_name {
             if !name.is_empty() {
@@ -61,12 +71,32 @@ impl MessageState {
         if self.count > 0 && msg.timestamp_unix() > self.last_timestamp {
             let delta = msg.timestamp_unix() - self.last_timestamp;
             if delta > 0.0 {
-                self.freq_samples.push(1.0 / delta);
-                if self.freq_samples.len() > 10 {
-                    self.freq_samples.remove(0);
+                // Treat a large discontinuity as the boundary between traffic
+                // bursts. Keeping a restart/power-cycle gap in the window made
+                // an otherwise steady FlexRay cadence appear much too slow.
+                let burst_gap = if self.freq_intervals.len() >= FREQUENCY_GAP_MIN_SAMPLES {
+                    let mut sorted = self.freq_intervals.clone();
+                    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let median = sorted[sorted.len() / 2];
+                    delta > median * FREQUENCY_GAP_MULTIPLIER
+                } else {
+                    false
+                };
+
+                if burst_gap {
+                    self.freq_intervals.clear();
+                    self.freq = 0.0;
+                } else {
+                    self.freq_intervals.push(delta);
+                    if self.freq_intervals.len() > FREQUENCY_WINDOW_SIZE {
+                        self.freq_intervals.remove(0);
+                    }
+
+                    // Calculate events per elapsed time. Averaging reciprocal
+                    // intervals overstates a cadence with alternating gaps.
+                    let elapsed: f64 = self.freq_intervals.iter().sum();
+                    self.freq = self.freq_intervals.len() as f32 / elapsed as f32;
                 }
-                // Moving average
-                self.freq = self.freq_samples.iter().sum::<f64>() as f32 / self.freq_samples.len() as f32;
             }
         }
 
@@ -139,16 +169,16 @@ impl MessageState {
     }
 }
 
-/// Key: (CAN ID, bus, direction)
+/// Row key: (frame_key, bus, direction). `frame_key` = (bus<<24)|(channel<<16)|slot_id.
 type MessageKey = (u32, u8, MessageDirection);
 
-/// Window showing live CAN message state - one row per CAN ID + direction (Cabana style)
+/// Window showing live FlexRay slot state — one row per slot+channel+direction
 pub struct MessageListWindow {
-    /// Map of (CAN ID, bus, direction) to current state
+    /// Map of (frame_key, bus, direction) to current state
     states: HashMap<MessageKey, MessageState>,
     /// All messages (for full history mode)
-    messages: Vec<CanMessage>,
-    /// Selected (CAN ID, bus, direction)
+    messages: Vec<FrMessage>,
+    /// Selected (frame_key, bus, direction)
     selected: Option<MessageKey>,
     /// Display mode
     live_mode: bool,
@@ -158,7 +188,7 @@ pub struct MessageListWindow {
     sort_column: usize,
     sort_ascending: bool,
     /// DBC file for message names
-    dbc_file: Option<DbcFile>,
+    cluster_file: Option<ClusterFile>,
 }
 
 impl MessageListWindow {
@@ -171,7 +201,7 @@ impl MessageListWindow {
             filter: String::new(),
             sort_column: 0,
             sort_ascending: true,
-            dbc_file: None,
+            cluster_file: None,
         }
     }
 
@@ -185,22 +215,25 @@ impl MessageListWindow {
         self.selected = None;
     }
 
-    pub fn set_messages(&mut self, messages: Vec<CanMessage>) {
+    pub fn set_messages(&mut self, messages: Vec<FrMessage>) {
         self.messages = messages;
     }
 
     /// Append messages (for streaming load)
-    pub fn append_messages(&mut self, msgs: &[CanMessage]) {
+    pub fn append_messages(&mut self, msgs: &[FrMessage]) {
         self.messages.extend_from_slice(msgs);
     }
 
-    pub fn set_dbc(&mut self, dbc: DbcFile) {
-        self.dbc_file = Some(dbc);
+    pub fn set_dbc(&mut self, dbc: ClusterFile) {
+        self.set_cluster(dbc);
+    }
 
-        // Update all existing message names with DBC names
-        if let Some(ref dbc) = self.dbc_file {
+    pub fn set_cluster(&mut self, cluster: ClusterFile) {
+        self.cluster_file = Some(cluster);
+
+        if let Some(ref cluster) = self.cluster_file {
             for ((msg_id, _bus, _dir), state) in self.states.iter_mut() {
-                if let Some(msg_def) = dbc.get_message(*msg_id) {
+                if let Some(msg_def) = cluster.get_message(*msg_id) {
                     let suffix = match state.direction {
                         MessageDirection::Rx => "",
                         MessageDirection::Tx => " (TX)",
@@ -212,21 +245,21 @@ impl MessageListWindow {
     }
 
     /// Update state with a received message (called during playback/live RX)
-    pub fn update_message(&mut self, msg: &CanMessage) {
+    pub fn update_message(&mut self, msg: &FrMessage) {
         self.update_message_with_direction(msg, MessageDirection::Rx);
     }
 
     /// Update state with a sent message (called when plugins send)
-    pub fn add_sent_message(&mut self, msg: &CanMessage) {
+    pub fn add_sent_message(&mut self, msg: &FrMessage) {
         self.update_message_with_direction(msg, MessageDirection::Tx);
     }
 
-    fn update_message_with_direction(&mut self, msg: &CanMessage, direction: MessageDirection) {
+    fn update_message_with_direction(&mut self, msg: &FrMessage, direction: MessageDirection) {
         let key = (msg.id, msg.bus, direction);
         let state = self.states.entry(key).or_insert_with(|| MessageState::new(msg.id, msg.bus, direction));
 
         // Get message name from DBC if available (RX only - TX keeps suffix)
-        let msg_name = self.dbc_file.as_ref()
+        let msg_name = self.cluster_file.as_ref()
             .and_then(|dbc| dbc.get_message(msg.id))
             .map(|m| {
                 let base = m.name.as_str();
@@ -334,8 +367,14 @@ impl MessageListWindow {
         is_playing: bool,
         clear_peer_on_select: &mut Option<&mut MessageListWindow>,
     ) {
+        let show_bus = self.states.values().any(|s| s.bus != 0);
+
         // Header
-        ui.text("ID   Bus   Dir  Name              Freq     Count   Data");
+        if show_bus {
+            ui.text("Slot  Bus Ch Dir  Name              Freq     Count   Data");
+        } else {
+            ui.text("Slot  Ch Dir  Name              Freq     Count   Data");
+        }
         ui.separator();
 
         // Collect and sort states
@@ -346,10 +385,13 @@ impl MessageListWindow {
         if !filter_lower.is_empty() {
             sorted_keys.retain(|key| {
                 if let Some(state) = self.states.get(key) {
-                    let id_str = format!("0x{:03X}", state.id);
+                    let slot = frame_key_slot(state.id);
+                    let ch_label = flexray_channel_label(frame_key_channel(state.id)).to_lowercase();
+                    let slot_str = format!("{}", slot);
                     let bus_str = format!("{}", state.bus);
                     let name_lower = state.name.to_lowercase();
-                    id_str.to_lowercase().contains(&filter_lower) ||
+                    slot_str.contains(&filter_lower) ||
+                    ch_label.contains(&filter_lower) ||
                     bus_str.contains(&filter_lower) ||
                     name_lower.contains(&filter_lower)
                 } else {
@@ -374,9 +416,9 @@ impl MessageListWindow {
             if self.sort_ascending { cmp } else { cmp.reverse() }
         });
 
-        // Render rows with two columns: ID|Bus|Dir|Name|Freq|Count | Data (colored bytes)
+        // Render rows with two columns: Slot|Ch|Dir|Name|Freq|Count | Data (colored bytes)
         ui.columns(2, "msg_list_cols", false);
-        ui.set_column_width(0, 360.0);  // Wide enough for ID, Bus, Dir, Name (18), Freq (8), Count (6)
+        ui.set_column_width(0, 360.0);
 
         for key in sorted_keys {
             let (id, bus, dir) = key;
@@ -393,10 +435,17 @@ impl MessageListWindow {
                 MessageDirection::Tx => Some(ui.push_style_color(StyleColor::Text, [0.4, 0.7, 1.0, 1.0])),
             };
 
-            // Column 0: ID, Bus, Dir, Name, Freq, Count
+            // Column 0: Slot, optional Bus, Ch, Dir, Name, Freq, Count
             let name_padded = format!("{:<18}", &state.name[..state.name.len().min(18)]);
-            let row_label = format!("0x{:03X}  {}    {}  {}{:>8}  {:>6}",
-                id, bus, dir_str, name_padded, state.freq_str(), state.count);
+            let slot = frame_key_slot(id);
+            let ch_label = flexray_channel_label(frame_key_channel(id));
+            let row_label = if show_bus {
+                format!("{:>4}  {}  {}  {}  {}{:>8}  {:>6}",
+                    slot, bus, ch_label, dir_str, name_padded, state.freq_str(), state.count)
+            } else {
+                format!("{:>4}  {}  {}  {}{:>8}  {:>6}",
+                    slot, ch_label, dir_str, name_padded, state.freq_str(), state.count)
+            };
 
             // Stable ID + span full row: during rapid playback, (1) label must not change or
             // ImGui loses the click, (2) full row must be clickable (including colored bytes).
@@ -475,17 +524,26 @@ impl MessageListWindow {
     }
 
     fn render_message_details(&self, ui: &Ui, state: &MessageState) {
-        ui.text(format!("Message: {} (0x{:03X})", state.name, state.id));
-        ui.text(format!("Frequency: {}", state.freq_str()));
-        ui.text(format!("Count: {}", state.count));
+        let slot = frame_key_slot(state.id);
+        let ch_label = flexray_channel_label(frame_key_channel(state.id));
+        ui.text(format!("Frame:  {}", state.name));
+        if state.bus != 0 {
+            ui.text(format!("Slot: {}   Channel: {}   Bus: {}", slot, ch_label, state.bus));
+        } else {
+            ui.text(format!("Slot: {}   Channel: {}", slot, ch_label));
+        }
+        ui.text(format!("Freq:   {}   Count: {}", state.freq_str(), state.count));
 
         ui.separator();
-        ui.text("Data bytes:");
-
-        // Show detailed byte view
+        ui.text("Payload bytes:");
         ui.indent();
         for (i, (&byte, &color)) in state.data.iter().zip(state.byte_colors.iter()).enumerate() {
-            ui.text_colored(color, format!("[{:2}] {:02X} ({:3})", i, byte, byte));
+            let word_label = if i % 2 == 0 {
+                format!(" W{}", i / 2)
+            } else {
+                String::new()
+            };
+            ui.text_colored(color, format!("[{:2}]{} {:02X} ({:3})", i, word_label, byte, byte));
         }
         ui.unindent();
     }
@@ -498,19 +556,44 @@ impl MessageListWindow {
         ui.text_wrapped("History mode shows all recorded messages.");
         ui.text(format!("Total messages: {}", self.messages.len()));
 
+        let show_bus = self.messages.iter().any(|m| m.bus != 0);
         let mut clipper = imgui::ListClipper::new(self.messages.len() as i32).begin(ui);
 
         while clipper.step() {
             for i in clipper.display_start()..clipper.display_end() {
                 let i = i as usize;
                 if let Some(msg) = self.messages.get(i) {
-                    let label = format!(
-                        "{} | 0x{:03X} [Bus {}] | {}",
-                        msg.timestamp.format("%H:%M:%S%.3f"),
-                        msg.id,
-                        msg.bus,
-                        msg.hex_data()
-                    );
+                    let ch_label = flexray_channel_label(msg.channel.as_bus());
+                    let label = if show_bus {
+                        format!(
+                            "{} | Slot {:3} Ch {} Cyc {:3} Bus {} HCRC {:03X} FCRC {} ST {:04X} | {}",
+                            msg.timestamp.format("%H:%M:%S%.3f"),
+                            msg.slot_id,
+                            ch_label,
+                            msg.cycle,
+                            msg.bus,
+                            msg.header_crc,
+                            msg.frame_crc
+                                .map(|crc| format!("{crc:06X}"))
+                                .unwrap_or_else(|| "------".to_string()),
+                            msg.slot_status,
+                            msg.hex_data()
+                        )
+                    } else {
+                        format!(
+                            "{} | Slot {:3} Ch {} Cyc {:3} HCRC {:03X} FCRC {} ST {:04X} | {}",
+                            msg.timestamp.format("%H:%M:%S%.3f"),
+                            msg.slot_id,
+                            ch_label,
+                            msg.cycle,
+                            msg.header_crc,
+                            msg.frame_crc
+                                .map(|crc| format!("{crc:06X}"))
+                                .unwrap_or_else(|| "------".to_string()),
+                            msg.slot_status,
+                            msg.hex_data()
+                        )
+                    };
 
                     if ui.selectable(&label) {
                         let msg = msg.clone();
@@ -527,8 +610,8 @@ impl MessageListWindow {
 }
 
 /// Window for editing DBC file definitions
-pub struct DbcEditorWindow {
-    dbc_file: DbcFile,
+pub struct ClusterEditorWindow {
+    cluster_file: ClusterFile,
     selected_message: Option<u32>,
     /// Pending load request
     pub load_requested: bool,
@@ -536,26 +619,26 @@ pub struct DbcEditorWindow {
     pub save_requested: bool,
 }
 
-impl DbcEditorWindow {
+impl ClusterEditorWindow {
     pub fn new() -> Self {
         Self {
-            dbc_file: DbcFile::new(),
+            cluster_file: ClusterFile::new(),
             selected_message: None,
             load_requested: false,
             save_requested: false,
         }
     }
 
-    pub fn set_dbc(&mut self, dbc_file: DbcFile) {
-        self.dbc_file = dbc_file;
+    pub fn set_dbc(&mut self, cluster_file: ClusterFile) {
+        self.cluster_file = cluster_file;
     }
 
-    pub fn get_dbc(&self) -> &DbcFile {
-        &self.dbc_file
+    pub fn get_dbc(&self) -> &ClusterFile {
+        &self.cluster_file
     }
 
     pub fn render(&mut self, ui: &Ui, is_open: &mut bool) {
-        ui.window("DBC Editor")
+        ui.window("Cluster Editor")
             .size([400.0, 400.0], Condition::FirstUseEver)
             .position([10.0, 450.0], Condition::FirstUseEver)
             .opened(is_open)
@@ -565,27 +648,27 @@ impl DbcEditorWindow {
     }
 
     pub fn render_content(&mut self, ui: &Ui) {
-        ui.text("DBC File Editor");
+        ui.text("Cluster File Editor");
         ui.text("Load a .dbc file to edit signal definitions");
 
         ui.separator();
 
-        if ui.button("Load DBC") {
+        if ui.button("Load Cluster") {
             self.load_requested = true;
         }
 
         ui.same_line();
-        if ui.button("Save DBC") {
+        if ui.button("Save Cluster") {
             self.save_requested = true;
         }
 
         ui.separator();
 
-        ui.text(format!("Messages: {} defined", self.dbc_file.messages.len()));
+        ui.text(format!("Messages: {} defined", self.cluster_file.messages.len()));
 
-        for msg in &self.dbc_file.messages {
+        for msg in &self.cluster_file.messages {
             let is_selected = self.selected_message == Some(msg.id);
-            let label = format!("0x{:03X} - {} ({})", msg.id, msg.name, msg.size);
+            let label = format!("0x{:03X} - {} ({})", msg.id, msg.name, msg.size());
 
             let _token = if is_selected {
                 Some(ui.push_style_color(StyleColor::Header, [0.3, 0.3, 0.4, 1.0]))
@@ -604,10 +687,10 @@ impl DbcEditorWindow {
 
         // Show selected message details
         if let Some(msg_id) = self.selected_message {
-            if let Some(msg) = self.dbc_file.get_message(msg_id) {
+            if let Some(msg) = self.cluster_file.get_message(msg_id) {
                 ui.text(format!("Message: {}", msg.name));
                 ui.text(format!("  ID: 0x{:03X}", msg.id));
-                ui.text(format!("  Size: {} bytes", msg.size));
+                ui.text(format!("  Size: {} bytes", msg.size()));
                 ui.text(format!("  Signals: {}", msg.signals.len()));
 
                 ui.separator();
@@ -629,5 +712,45 @@ impl DbcEditorWindow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod message_state_tests {
+    use super::*;
+    use crate::core::{FrChannel, FrPayload};
+    use chrono::{TimeZone, Utc};
+
+    fn update_at(state: &mut MessageState, timestamp_ms: i64) {
+        let mut message = FrMessage::new(0, FrChannel::A, 61, FrPayload::from_slice(&[0; 16]));
+        message.timestamp = Utc.timestamp_millis_opt(timestamp_ms).single().unwrap();
+        state.update(&message, None);
+    }
+
+    #[test]
+    fn frequency_uses_elapsed_window_and_resets_across_burst_gap() {
+        let mut state = MessageState::new(61, 0, MessageDirection::Rx);
+        let mut timestamp_ms = 1_700_000_000_000i64;
+        update_at(&mut state, timestamp_ms);
+
+        for delta_ms in [10, 20, 10, 20, 10, 20, 10, 20, 10, 20] {
+            timestamp_ms += delta_ms;
+            update_at(&mut state, timestamp_ms);
+        }
+
+        assert!((state.freq - 66.666_67).abs() < 0.01);
+        assert_eq!(state.count, 11);
+
+        timestamp_ms += 2_800;
+        update_at(&mut state, timestamp_ms);
+        assert_eq!(state.freq, 0.0);
+        assert_eq!(state.count, 12);
+
+        timestamp_ms += 10;
+        update_at(&mut state, timestamp_ms);
+        timestamp_ms += 20;
+        update_at(&mut state, timestamp_ms);
+        assert!((state.freq - 66.666_67).abs() < 0.01);
+        assert_eq!(state.count, 14);
     }
 }

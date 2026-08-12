@@ -1,16 +1,19 @@
-use imgui::{Condition, StyleColor, Ui, TreeNodeFlags};
-use crate::core::dbc::{DbcFile, DbcMessage, DbcSignal, ByteOrder, ValueType};
+﻿use imgui::{Condition, StyleColor, Ui, TreeNodeFlags};
+use crate::core::cluster::{
+    frame_key_channel, frame_key_slot, ClusterFile, ClusterFrame, ClusterSignal, ByteOrder,
+    ValueType,
+};
 
 /// Enhanced DBC editor for reverse engineering
-pub struct DbcEditorEnhanced {
-    dbc_file: DbcFile,
-    selected_message_id: Option<u32>,
+pub struct ClusterEditorEnhanced {
+    cluster_file: ClusterFile,
+    selected_frame_key: Option<u32>,
     selected_signal_name: Option<String>,
     show_bit_editor: bool,
     show_validation: bool,
     validation_errors: Vec<String>,
     // New message/signal fields
-    new_message_id: String,
+    new_frame_key: String,
     new_message_name: String,
     new_message_size: String,
     new_signal_name: String,
@@ -23,16 +26,16 @@ pub struct DbcEditorEnhanced {
     edit_value_type_unsigned: bool,
 }
 
-impl DbcEditorEnhanced {
+impl ClusterEditorEnhanced {
     pub fn new() -> Self {
         Self {
-            dbc_file: DbcFile::new(),
-            selected_message_id: None,
+            cluster_file: ClusterFile::new(),
+            selected_frame_key: None,
             selected_signal_name: None,
             show_bit_editor: true,
             show_validation: false,
             validation_errors: Vec::new(),
-            new_message_id: String::new(),
+            new_frame_key: String::new(),
             new_message_name: String::new(),
             new_message_size: String::from("8"),
             new_signal_name: String::new(),
@@ -45,33 +48,41 @@ impl DbcEditorEnhanced {
         }
     }
 
-    pub fn set_dbc(&mut self, dbc_file: DbcFile) {
-        self.dbc_file = dbc_file;
-        self.selected_message_id = None;
+    pub fn set_dbc(&mut self, cluster_file: ClusterFile) {
+        self.cluster_file = cluster_file;
+        self.selected_frame_key = None;
         self.selected_signal_name = None;
         self.validation_errors.clear();
     }
 
-    pub fn get_dbc(&self) -> &DbcFile {
-        &self.dbc_file
+    pub fn get_dbc(&self) -> &ClusterFile {
+        &self.cluster_file
     }
 
     /// Validate the current DBC file
     pub fn validate(&mut self) {
         self.validation_errors.clear();
 
-        for msg in &self.dbc_file.messages {
-            // Check message size
-            if msg.size == 0 {
+        for msg in &self.cluster_file.messages {
+            let slot = frame_key_slot(msg.id);
+            let channel = frame_key_channel(msg.id);
+            let payload_len = msg.payload_length.max(msg.dlc as u16) as usize;
+
+            if payload_len == 0 {
                 self.validation_errors.push(format!(
-                    "Message {} (0x{:03X}): DLC is 0",
-                    msg.name, msg.id
+                    "Frame {} slot {} ch {}: payload length is 0",
+                    msg.name, slot, channel
                 ));
             }
-            if msg.size > 8 {
+            if payload_len > 254 {
                 self.validation_errors.push(format!(
-                    "Message {} (0x{:03X}): DLC {} > 8 (not CAN 2.0 compliant)",
-                    msg.name, msg.id, msg.size
+                    "Frame {} slot {} ch {}: payload length {} exceeds FlexRay maximum (254)",
+                    msg.name, slot, channel, payload_len
+                ));
+            } else if payload_len > 16 {
+                self.validation_errors.push(format!(
+                    "Frame {} slot {} ch {}: payload length {} > 16 (FlexTera stock firmware limit)",
+                    msg.name, slot, channel, payload_len
                 ));
             }
 
@@ -91,10 +102,10 @@ impl DbcEditorEnhanced {
             for signal in &msg.signals {
                 let end_bit = signal.start_bit + signal.bit_length - 1;
 
-                if end_bit >= (msg.size as u8 * 8) {
+                if end_bit >= (payload_len as u16) * 8 {
                     self.validation_errors.push(format!(
-                        "Message {} / Signal {}: Extends beyond message DLC",
-                        msg.name, signal.name
+                        "Frame {} / Signal {}: extends beyond payload ({} bytes)",
+                        msg.name, signal.name, payload_len
                     ));
                 }
             }
@@ -103,7 +114,7 @@ impl DbcEditorEnhanced {
 
     /// Render the DBC editor
     pub fn render(&mut self, ui: &Ui) {
-        ui.window("DBC Editor (Enhanced)")
+        ui.window("Cluster Editor (Enhanced)")
             .size([900.0, 600.0], Condition::FirstUseEver)
             .build(|| {
                 // Left panel: Message list
@@ -121,7 +132,7 @@ impl DbcEditorEnhanced {
                 ui.columns(1, "", false);
 
                 // Bit editor at bottom
-                if self.show_bit_editor && self.selected_message_id.is_some() {
+                if self.show_bit_editor && self.selected_frame_key.is_some() {
                     ui.separator();
                     self.render_bit_editor(ui);
                 }
@@ -140,7 +151,7 @@ impl DbcEditorEnhanced {
 
         // Add new message
         if ui.collapsing_header("Add Message", TreeNodeFlags::empty()) {
-            ui.input_text("ID (hex)", &mut self.new_message_id)
+            ui.input_text("ID (hex)", &mut self.new_frame_key)
                 .hint("0x123")
                 .build();
             ui.input_text("Name", &mut self.new_message_name)
@@ -150,11 +161,11 @@ impl DbcEditorEnhanced {
                 .build();
 
             if ui.button("Add") {
-                if let Ok(id) = u32::from_str_radix(self.new_message_id.trim_start_matches("0x"), 16) {
+                if let Ok(id) = u32::from_str_radix(self.new_frame_key.trim_start_matches("0x"), 16) {
                     if let Ok(size) = self.new_message_size.parse::<u8>() {
-                        let msg = DbcMessage::new(id, &self.new_message_name, size);
-                        self.dbc_file.add_message(msg);
-                        self.new_message_id.clear();
+                        let msg = ClusterFrame::new(id, &self.new_message_name, size);
+                        self.cluster_file.add_message(msg);
+                        self.new_frame_key.clear();
                         self.new_message_name.clear();
                     }
                 }
@@ -163,12 +174,12 @@ impl DbcEditorEnhanced {
         }
 
         // Message list (collect data first to avoid borrow issues)
-        let msg_data: Vec<(u32, String, usize)> = self.dbc_file.messages.iter()
+        let msg_data: Vec<(u32, String, usize)> = self.cluster_file.messages.iter()
             .map(|m| (m.id, m.name.clone(), m.signals.len()))
             .collect();
 
         for (msg_id, msg_name, signal_count) in msg_data {
-            let is_selected = self.selected_message_id == Some(msg_id);
+            let is_selected = self.selected_frame_key == Some(msg_id);
             let _tok = if is_selected {
                 Some(ui.push_style_color(StyleColor::Header, [0.3, 0.3, 0.5, 1.0]))
             } else {
@@ -177,7 +188,7 @@ impl DbcEditorEnhanced {
 
             let label = format!("0x{:03X} - {}", msg_id, msg_name);
             if ui.selectable(&label) {
-                self.selected_message_id = Some(msg_id);
+                self.selected_frame_key = Some(msg_id);
                 self.selected_signal_name = None;
             }
 
@@ -186,17 +197,17 @@ impl DbcEditorEnhanced {
             // Context menu
             if let Some(_popup) = ui.begin_popup_context_item() {
                 if ui.selectable("Delete") {
-                    self.dbc_file.remove_message(msg_id);
-                    if self.selected_message_id == Some(msg_id) {
-                        self.selected_message_id = None;
+                    self.cluster_file.remove_message(msg_id);
+                    if self.selected_frame_key == Some(msg_id) {
+                        self.selected_frame_key = None;
                     }
                 }
                 if ui.selectable("Duplicate") {
-                    if let Some(msg) = self.dbc_file.get_message(msg_id) {
+                    if let Some(msg) = self.cluster_file.get_message(msg_id) {
                         let mut new_msg = msg.clone();
                         new_msg.id = msg_id + 1;
                         new_msg.name = format!("{}_copy", msg_name);
-                        self.dbc_file.add_message(new_msg);
+                        self.cluster_file.add_message(new_msg);
                     }
                 }
             }
@@ -206,14 +217,14 @@ impl DbcEditorEnhanced {
             ui.text_colored([0.6, 0.6, 0.6, 1.0], format!("({})", signal_count));
         }
 
-        ui.text(format!("\n{} messages defined", self.dbc_file.messages.len()));
+        ui.text(format!("\n{} messages defined", self.cluster_file.messages.len()));
     }
 
     fn render_signal_list(&mut self, ui: &Ui) {
         ui.text("Signals");
         ui.separator();
 
-        let selected_id = match self.selected_message_id {
+        let selected_id = match self.selected_frame_key {
             Some(id) => id,
             None => {
                 ui.text("Select a message to view signals");
@@ -238,7 +249,7 @@ impl DbcEditorEnhanced {
                     self.new_signal_factor.parse::<f64>(),
                     self.new_signal_offset.parse::<f64>(),
                 ) {
-                    let signal = DbcSignal::with_options(
+                    let signal = ClusterSignal::with_options(
                         &self.new_signal_name,
                         start,
                         len,
@@ -247,7 +258,7 @@ impl DbcEditorEnhanced {
                         factor,
                         offset,
                     );
-                    if let Some(msg) = self.dbc_file.get_message_mut(selected_id) {
+                    if let Some(msg) = self.cluster_file.get_message_mut(selected_id) {
                         msg.add_signal(signal);
                     }
                     self.new_signal_name.clear();
@@ -257,7 +268,7 @@ impl DbcEditorEnhanced {
         }
 
         // Collect signal data first to avoid borrow issues
-        let signal_data: Vec<(String, u8, u8, bool)> = match self.dbc_file.get_message(selected_id) {
+        let signal_data: Vec<(String, u8, u8, bool)> = match self.cluster_file.get_message(selected_id) {
             Some(msg) => msg.signals.iter()
                 .map(|s| (s.name.clone(), s.start_bit, s.bit_length, s.byte_order == ByteOrder::Intel))
                 .collect(),
@@ -280,7 +291,7 @@ impl DbcEditorEnhanced {
                 self.selected_signal_name = Some(signal_name.clone());
                 self.edit_byte_order_intel = is_intel;
                 // Get value type from signal
-                if let Some(msg) = self.dbc_file.get_message(selected_id) {
+                if let Some(msg) = self.cluster_file.get_message(selected_id) {
                     if let Some(sig) = msg.signals.iter().find(|s| s.name == signal_name) {
                         self.edit_value_type_unsigned = sig.value_type == ValueType::Unsigned;
                     }
@@ -292,7 +303,7 @@ impl DbcEditorEnhanced {
             // Context menu for deletion
             if let Some(_popup) = ui.begin_popup_context_item() {
                 if ui.selectable("Delete") {
-                    if let Some(msg) = self.dbc_file.get_message_mut(selected_id) {
+                    if let Some(msg) = self.cluster_file.get_message_mut(selected_id) {
                         msg.signals.retain(|s| s.name != signal_name);
                     }
                     if self.selected_signal_name == Some(signal_name.clone()) {
@@ -307,7 +318,7 @@ impl DbcEditorEnhanced {
         ui.text("Signal Details");
         ui.separator();
 
-        let (selected_id, signal_name) = match (self.selected_message_id, &self.selected_signal_name) {
+        let (selected_id, signal_name) = match (self.selected_frame_key, &self.selected_signal_name) {
             (Some(id), Some(name)) => (id, name.clone()),
             _ => {
                 ui.text("Select a signal to edit");
@@ -316,7 +327,7 @@ impl DbcEditorEnhanced {
         };
 
         // Get mutable access to the signal
-        let signal = match self.dbc_file.get_message_mut(selected_id) {
+        let signal = match self.cluster_file.get_message_mut(selected_id) {
             Some(msg) => msg.signals.iter_mut().find(|s| s.name == signal_name),
             None => return,
         };
@@ -402,17 +413,17 @@ impl DbcEditorEnhanced {
     }
 
     fn render_bit_editor(&mut self, ui: &Ui) {
-        let selected_id = match self.selected_message_id {
+        let selected_id = match self.selected_frame_key {
             Some(id) => id,
             None => return,
         };
 
-        let msg = match self.dbc_file.get_message(selected_id) {
+        let msg = match self.cluster_file.get_message(selected_id) {
             Some(m) => m,
             None => return,
         };
 
-        ui.text(format!("Bit Layout - {} (0x{:03X}) - {} bytes", msg.name, msg.id, msg.size));
+        ui.text(format!("Bit Layout - {} (0x{:03X}) - {} bytes", msg.name, msg.id, msg.size()));
         ui.separator();
 
         let draw_list = ui.get_window_draw_list();
@@ -422,7 +433,7 @@ impl DbcEditorEnhanced {
         let label_width = 30.0;
 
         // Draw byte labels on left
-        for byte_idx in 0..msg.size as usize {
+        for byte_idx in 0..msg.size() as usize {
             let y = cursor[1] + byte_idx as f32 * (cell_size + gap);
             draw_list.add_text(
                 [cursor[0], y + 4.0],
@@ -432,7 +443,7 @@ impl DbcEditorEnhanced {
         }
 
         // Draw bit grid
-        for byte_idx in 0..msg.size as usize {
+        for byte_idx in 0..msg.size() as usize {
             for bit_idx in 0..8 {
                 let bit_pos = byte_idx * 8 + bit_idx;
                 let x = cursor[0] + label_width + bit_idx as f32 * (cell_size + gap);
@@ -458,7 +469,7 @@ impl DbcEditorEnhanced {
         }
 
         // Reserve space
-        let total_height = msg.size as f32 * (cell_size + gap);
+        let total_height = msg.size() as f32 * (cell_size + gap);
         ui.dummy([label_width + 8.0 * (cell_size + gap), total_height]);
 
         // Legend
@@ -473,7 +484,7 @@ impl DbcEditorEnhanced {
         }
     }
 
-    fn get_bit_info(&self, msg: &DbcMessage, bit_pos: u8) -> ([f32; 4], Option<String>) {
+    fn get_bit_info(&self, msg: &ClusterFrame, bit_pos: u8) -> ([f32; 4], Option<String>) {
         for signal in &msg.signals {
             let start = signal.start_bit;
             let end = start + signal.bit_length - 1;
@@ -522,7 +533,7 @@ impl DbcEditorEnhanced {
 }
 
 /// Check if two signals overlap
-fn signals_overlap(a: &DbcSignal, b: &DbcSignal) -> bool {
+fn signals_overlap(a: &ClusterSignal, b: &ClusterSignal) -> bool {
     let a_start = a.start_bit;
     let a_end = a.start_bit + a.bit_length - 1;
     let b_start = b.start_bit;
@@ -532,7 +543,7 @@ fn signals_overlap(a: &DbcSignal, b: &DbcSignal) -> bool {
     a_start <= b_end && b_start <= a_end
 }
 
-impl Default for DbcEditorEnhanced {
+impl Default for ClusterEditorEnhanced {
     fn default() -> Self {
         Self::new()
     }

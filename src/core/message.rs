@@ -1,147 +1,263 @@
-use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
-/// Stack-allocated CAN data payload (0-8 bytes, no heap allocation).
-///
-/// CAN frames always carry 0-8 bytes. Using a fixed-size array avoids a heap
-/// allocation per message — critical when loading logs with millions of messages.
-/// Implements `Deref<Target=[u8]>` so `.len()`, `.iter()`, `.get()`, indexing,
-/// and slice comparisons all work transparently.
-#[derive(Clone, Copy)]
-pub struct CanData {
-    bytes: [u8; 8],
-    len: u8,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrChannel {
+    A = 0,
+    B = 1,
 }
 
-impl CanData {
-    /// Create an empty CAN data payload.
-    pub fn new() -> Self {
-        Self { bytes: [0; 8], len: 0 }
-    }
-
-    /// Create from a byte slice (truncates to 8 bytes).
-    pub fn from_slice(data: &[u8]) -> Self {
-        let mut bytes = [0u8; 8];
-        let len = data.len().min(8);
-        bytes[..len].copy_from_slice(&data[..len]);
-        Self { bytes, len: len as u8 }
-    }
-
-    /// Append a byte (ignored if already at 8 bytes).
-    pub fn push(&mut self, byte: u8) {
-        if (self.len as usize) < 8 {
-            self.bytes[self.len as usize] = byte;
-            self.len += 1;
+impl FrChannel {
+    pub fn from_bus(bus: u8) -> Self {
+        if bus == 1 {
+            FrChannel::B
+        } else {
+            FrChannel::A
         }
     }
 
-    /// Get the payload as a slice.
+    /// Map UART / firmware channel byte (0 = A, 1 = B).
+    pub fn from_wire(channel: u8) -> Self {
+        if channel == 1 {
+            FrChannel::B
+        } else {
+            FrChannel::A
+        }
+    }
+
+    pub fn as_bus(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct FrPayload {
+    bytes: [u8; 254],
+    len: u16,
+}
+
+impl FrPayload {
+    pub fn new() -> Self {
+        Self {
+            bytes: [0; 254],
+            len: 0,
+        }
+    }
+
+    pub fn from_slice(data: &[u8]) -> Self {
+        let mut bytes = [0u8; 254];
+        let len = data.len().min(254);
+        bytes[..len].copy_from_slice(&data[..len]);
+        Self {
+            bytes,
+            len: len as u16,
+        }
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
     }
 
-    /// Convert to a heap-allocated Vec (for APIs that require Vec<u8>).
     pub fn to_vec(&self) -> Vec<u8> {
         self.as_slice().to_vec()
     }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
-impl Default for CanData {
+impl Default for FrPayload {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl std::ops::Deref for CanData {
+impl std::ops::Deref for FrPayload {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         self.as_slice()
     }
 }
 
-impl std::fmt::Debug for CanData {
+impl std::fmt::Debug for FrPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.as_slice())
     }
 }
 
-impl PartialEq for CanData {
+impl PartialEq for FrPayload {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl PartialEq<Vec<u8>> for CanData {
-    fn eq(&self, other: &Vec<u8>) -> bool {
-        self.as_slice() == other.as_slice()
+impl Serialize for FrPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
     }
 }
 
-impl PartialEq<&[u8]> for CanData {
-    fn eq(&self, other: &&[u8]) -> bool {
-        self.as_slice() == *other
+impl<'de> Deserialize<'de> for FrPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Ok(FrPayload::from_slice(&bytes))
     }
 }
 
-impl From<Vec<u8>> for CanData {
+impl From<Vec<u8>> for FrPayload {
     fn from(v: Vec<u8>) -> Self {
         Self::from_slice(&v)
     }
 }
 
-impl From<&[u8]> for CanData {
+impl From<&[u8]> for FrPayload {
     fn from(s: &[u8]) -> Self {
         Self::from_slice(s)
     }
 }
 
-impl Serialize for CanData {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Serialize as a sequence of bytes for compatibility with Vec<u8> format
-        self.as_slice().serialize(serializer)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrMessageKind {
+    FlexRayFrame,
+    FlexteraTelemetry,
+    HostCommand,
 }
 
-impl<'de> Deserialize<'de> for CanData {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Ok(CanData::from_slice(&bytes))
-    }
-}
-
-/// A raw CAN message
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CanMessage {
-    /// Timestamp in UTC
+pub struct FrMessage {
     pub timestamp: DateTime<Utc>,
-
-    /// CAN bus ID (0, 1, 2, etc.)
     pub bus: u8,
-
-    /// CAN message ID (11-bit or 29-bit)
+    pub channel: FrChannel,
+    pub slot_id: u16,
+    /// Chart / list key (bus + channel + slot).
     pub id: u32,
-
-    /// Raw data bytes (0-8 bytes, stack-allocated)
-    pub data: CanData,
+    pub cycle: u8,
+    pub macrotick: u16,
+    /// Payload length reported by the FlexRay header, in 16-bit words.
+    #[serde(default)]
+    pub payload_length_words: u8,
+    /// FlexRay header CRC reported by the controller.
+    #[serde(default)]
+    pub header_crc: u16,
+    /// Raw controller header flags (including preamble/non-null state).
+    #[serde(default)]
+    pub header_flags: u16,
+    /// Raw slot status reported by the controller.
+    #[serde(default)]
+    pub slot_status: u16,
+    /// Header flags recovered by matching the controller's CRC-11.
+    #[serde(default)]
+    pub sync: bool,
+    #[serde(default)]
+    pub startup: bool,
+    /// Calculated channel-dependent 24-bit frame CRC when HCRC was valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_crc: Option<u32>,
+    pub data: FrPayload,
+    pub kind: FrMessageKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flextera_samples: Option<[u16; 4]>,
 }
 
-impl CanMessage {
-    /// Create a new CAN message
-    pub fn new(bus: u8, id: u32, data: CanData) -> Self {
+impl FrMessage {
+    pub fn new(bus: u8, channel: FrChannel, slot_id: u16, data: FrPayload) -> Self {
+        let id = frame_key(bus, channel, slot_id);
         Self {
             timestamp: Utc::now(),
             bus,
+            channel,
+            slot_id,
             id,
+            cycle: 0,
+            macrotick: 0,
+            payload_length_words: (data.len() / 2).min(u8::MAX as usize) as u8,
+            header_crc: 0,
+            header_flags: 0,
+            slot_status: 0,
+            sync: false,
+            startup: false,
+            frame_crc: None,
             data,
+            kind: FrMessageKind::FlexRayFrame,
+            flextera_samples: None,
         }
     }
 
-    /// Check if this is an extended (29-bit) CAN ID
-    pub fn is_extended(&self) -> bool {
-        self.id > 0x7FF
+    pub fn from_log_row(timestamp: DateTime<Utc>, bus: u8, id: u32, data: FrPayload) -> Self {
+        Self::from_csv_row(timestamp, bus, id, None, None, data)
     }
 
-    /// Get data as hex string
+    /// Build a message from a CSV row (`id` may be a slot, legacy ID, or full `frame_key`).
+    pub fn from_csv_row(
+        timestamp: DateTime<Utc>,
+        bus_col: u8,
+        id: u32,
+        slot_col: Option<u16>,
+        channel_col: Option<u8>,
+        data: FrPayload,
+    ) -> Self {
+        use crate::core::cluster::{frame_key, frame_key_bus, frame_key_channel, frame_key_slot};
+
+        let (bus, channel, slot_id, frame_id) = if id > 0xFFFF {
+            (
+                frame_key_bus(id),
+                FrChannel::from_wire(frame_key_channel(id)),
+                frame_key_slot(id),
+                id,
+            )
+        } else if let Some(slot) = slot_col {
+            let channel = channel_col
+                .map(FrChannel::from_wire)
+                .unwrap_or_else(|| FrChannel::from_bus(bus_col));
+            (
+                bus_col,
+                channel,
+                slot,
+                frame_key(bus_col, channel.as_bus(), slot),
+            )
+        } else {
+            let slot_id = id as u16;
+            let channel = channel_col
+                .map(FrChannel::from_wire)
+                .unwrap_or_else(|| FrChannel::from_bus(bus_col));
+            (
+                bus_col,
+                channel,
+                slot_id,
+                frame_key(bus_col, channel.as_bus(), slot_id),
+            )
+        };
+
+        Self {
+            timestamp,
+            bus,
+            channel,
+            slot_id,
+            id: frame_id,
+            cycle: 0,
+            macrotick: 0,
+            payload_length_words: (data.len() / 2).min(u8::MAX as usize) as u8,
+            header_crc: 0,
+            header_flags: 0,
+            slot_status: 0,
+            sync: false,
+            startup: false,
+            frame_crc: None,
+            data,
+            kind: FrMessageKind::FlexRayFrame,
+            flextera_samples: None,
+        }
+    }
+
+    pub fn frame_key(&self) -> u32 {
+        self.id
+    }
+
     pub fn hex_data(&self) -> String {
         self.data
             .iter()
@@ -150,27 +266,120 @@ impl CanMessage {
             .join(" ")
     }
 
-    /// Get timestamp as Unix timestamp in seconds
     pub fn timestamp_unix(&self) -> f64 {
         self.timestamp.timestamp_millis() as f64 / 1000.0
     }
 
-    /// Parse hex string to CAN data bytes
-    pub fn parse_hex(hex: &str) -> anyhow::Result<CanData> {
+    pub fn parse_hex(hex: &str) -> anyhow::Result<FrPayload> {
         let hex = hex.replace(' ', "");
-        // Strip 0x or 0X prefix if present
-        let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(&hex);
-
+        let hex = hex
+            .strip_prefix("0x")
+            .or_else(|| hex.strip_prefix("0X"))
+            .unwrap_or(&hex);
         if hex.len() % 2 != 0 {
             anyhow::bail!("Hex string must have even length");
         }
-
         let bytes: Vec<u8> = (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| anyhow::anyhow!("Failed to parse hex: {}", e))?;
-
-        Ok(CanData::from_slice(&bytes))
+        Ok(FrPayload::from_slice(&bytes))
     }
+
+    /// Build a FlexRay RX frame from board UART snapshot words (`FlexRay_RXBuffer` on the MCU).
+    pub fn from_flexray_rx(
+        bus: u8,
+        channel: FrChannel,
+        slot_id: u16,
+        cycle: u8,
+        payload_words: &[u16],
+    ) -> Self {
+        Self::from_flexray_capture(
+            bus,
+            channel,
+            slot_id,
+            cycle,
+            payload_words.len().min(u8::MAX as usize) as u8,
+            payload_words,
+            0,
+            0,
+            0,
+        )
+    }
+
+    /// Build a live frame from one validated FlexTeraRay message-buffer record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_flexray_capture(
+        bus: u8,
+        channel: FrChannel,
+        slot_id: u16,
+        cycle: u8,
+        payload_length_words: u8,
+        payload_words: &[u16],
+        header_crc: u16,
+        header_flags: u16,
+        slot_status: u16,
+    ) -> Self {
+        let mut payload = FrPayload::new();
+        let word_count = payload_words.len().min(16);
+        for (i, &w) in payload_words.iter().enumerate().take(word_count) {
+            let off = i * 2;
+            payload.bytes[off] = (w & 0xFF) as u8;
+            payload.bytes[off + 1] = (w >> 8) as u8;
+        }
+        payload.len = (word_count * 2).min(254) as u16;
+        let inferred_flags =
+            crate::core::infer_flexray_header_flags(slot_id, payload_length_words, header_crc);
+        let (sync, startup) = inferred_flags.unwrap_or((false, false));
+        let payload_preamble = (header_flags & 0x4000) != 0;
+        let non_null = (header_flags & 0x2000) != 0;
+        let frame_crc = inferred_flags
+            .filter(|_| word_count == usize::from(payload_length_words))
+            .map(|_| {
+                crate::core::flexray_frame_crc24(
+                    channel.as_bus(),
+                    payload_preamble,
+                    non_null,
+                    sync,
+                    startup,
+                    slot_id,
+                    payload_length_words,
+                    header_crc,
+                    cycle,
+                    payload.as_slice(),
+                )
+            });
+        let id = frame_key(bus, channel, slot_id);
+        Self {
+            timestamp: Utc::now(),
+            bus,
+            channel,
+            slot_id,
+            id,
+            cycle,
+            macrotick: 0,
+            payload_length_words,
+            header_crc,
+            header_flags,
+            slot_status,
+            sync,
+            startup,
+            frame_crc,
+            data: payload,
+            kind: FrMessageKind::FlexRayFrame,
+            flextera_samples: None,
+        }
+    }
+
+    /// Back-compat: maps old call sites to [`from_flexray_rx`] on slot 4 channel A.
+    pub fn from_flextera_telemetry(bus: u8, samples: [u16; 4]) -> Self {
+        let mut words = [0u16; 8];
+        words[..4].copy_from_slice(&samples);
+        Self::from_flexray_rx(bus, FrChannel::A, 4, 0, &words)
+    }
+}
+
+pub fn frame_key(bus: u8, channel: FrChannel, slot_id: u16) -> u32 {
+    crate::core::cluster::frame_key(bus, channel.as_bus(), slot_id)
 }

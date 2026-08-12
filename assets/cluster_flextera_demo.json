@@ -1,0 +1,49 @@
+{
+  "name": "FlexTera_TwoNode_Demo",
+  "version": "1.0",
+  "messages": [
+    {
+      "slot_id": 1,
+      "name": "FR_Slot1",
+      "channel": 0,
+      "id": 1,
+      "dlc": 16,
+      "payload_length": 16,
+      "header_crc": 242,
+      "sync_frame": true,
+      "startup_frame": true,
+      "signals": [
+        { "name": "Slot1_Word0", "start_bit": 0, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot1_Word1", "start_bit": 16, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot1_Word2", "start_bit": 32, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot1_Word3", "start_bit": 48, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot1_Word4", "start_bit": 64, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot1_Word5", "start_bit": 80, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot1_Word6", "start_bit": 96, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot1_Word7", "start_bit": 112, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false }
+      ]
+    },
+    {
+      "slot_id": 4,
+      "name": "FR_Slot4",
+      "channel": 0,
+      "id": 4,
+      "dlc": 16,
+      "payload_length": 16,
+      "header_crc": 1747,
+      "sync_frame": true,
+      "startup_frame": true,
+      "signals": [
+        { "name": "Slot4_Word0", "start_bit": 0, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot4_Word1", "start_bit": 16, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot4_Word2", "start_bit": 32, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot4_Word3", "start_bit": 48, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot4_Word4", "start_bit": 64, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot4_Word5", "start_bit": 80, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot4_Word6", "start_bit": 96, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false },
+        { "name": "Slot4_Word7", "start_bit": 112, "bit_length": 16, "factor": 1.0, "offset": 0.0, "unit": null, "byte_order": "Intel", "value_type": "Unsigned", "signed": false, "minimum": null, "maximum": null, "multiplexor": false }
+      ]
+    }
+  ],
+  "value_tables": {}
+}

@@ -22,9 +22,7 @@ pub fn log_buffer() -> Arc<Mutex<Vec<String>>> {
 
 /// Returns the log file path (for display in UI).
 pub fn log_file_path() -> Option<std::path::PathBuf> {
-    dirs::data_local_dir()
-        .or_else(dirs::config_dir)
-        .map(|p| p.join("can-viz").join("dermo.log"))
+    crate::config_paths::log_file_path()
 }
 
 /// Initialize logging: stderr (console), file, and in-memory buffer.

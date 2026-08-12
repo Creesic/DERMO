@@ -1,11 +1,14 @@
-pub mod can_interface;
-pub mod serial_can;
-pub mod mock;
-pub mod can_manager;
-pub mod can_collection;
+pub mod flexray_interface;
+pub mod flextera_protocol;
+pub mod serial_flextera;
+pub mod mock_flexray;
+pub mod flexray_manager;
+pub mod flexray_collection;
 
-pub use can_interface::CanInterface;
-pub use serial_can::SerialCanInterface;
-pub use mock::MockCanInterface;
-pub use can_manager::{CanManager, ManagerMessage, ConnectionStatus, ManagerStats};
-pub use can_collection::{CanManagerCollection, ManagedInterface, InterfaceStats};
+pub use flexray_interface::FlexRayInterface;
+pub use serial_flextera::SerialFlexteraInterface;
+pub use mock_flexray::MockFlexRayInterface;
+pub use flexray_manager::{
+    FlexRayManager, ManagerMessage, ConnectionStatus, ManagerStats,
+};
+pub use flexray_collection::{FlexRayManagerCollection, ManagedInterface, InterfaceStats};

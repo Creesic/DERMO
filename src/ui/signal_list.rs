@@ -1,5 +1,5 @@
-use imgui::{Condition, Ui, Window};
-use crate::core::dbc::DbcFile;
+﻿use imgui::{Condition, Ui, Window};
+use crate::core::cluster::ClusterFile;
 
 /// Window for browsing and selecting signals to plot
 pub struct SignalListWindow {
@@ -11,7 +11,7 @@ pub struct SignalListWindow {
 /// A signal that can be plotted
 #[derive(Clone)]
 pub struct PlottableSignal {
-    pub message_id: u32,
+    pub frame_key: u32,
     pub message_name: String,
     pub signal_name: String,
     pub unit: Option<String>,
@@ -28,13 +28,13 @@ impl SignalListWindow {
     }
 
     /// Update the signal list from a DBC file
-    pub fn update_from_dbc(&mut self, dbc: &DbcFile) {
+    pub fn update_from_dbc(&mut self, dbc: &ClusterFile) {
         self.plottable_signals.clear();
 
         for msg in &dbc.messages {
             for signal in &msg.signals {
                 self.plottable_signals.push(PlottableSignal {
-                    message_id: msg.id,
+                    frame_key: msg.id,
                     message_name: msg.name.clone(),
                     signal_name: signal.name.clone(),
                     unit: signal.unit.clone(),
@@ -56,14 +56,14 @@ impl SignalListWindow {
     pub fn get_plotted_signals(&self) -> Vec<(u32, &str)> {
         self.plottable_signals.iter()
             .filter(|s| s.is_plotted)
-            .map(|s| (s.message_id, s.signal_name.as_str()))
+            .map(|s| (s.frame_key, s.signal_name.as_str()))
             .collect()
     }
 
     /// Toggle a signal's plot status
-    pub fn toggle_plot(&mut self, message_id: u32, signal_name: &str) {
+    pub fn toggle_plot(&mut self, frame_key: u32, signal_name: &str) {
         for signal in &mut self.plottable_signals {
-            if signal.message_id == message_id && signal.signal_name == signal_name {
+            if signal.frame_key == frame_key && signal.signal_name == signal_name {
                 signal.is_plotted = !signal.is_plotted;
                 break;
             }
@@ -71,9 +71,9 @@ impl SignalListWindow {
     }
 
     /// Set plot status for a signal
-    pub fn set_plot(&mut self, message_id: u32, signal_name: &str, plotted: bool) {
+    pub fn set_plot(&mut self, frame_key: u32, signal_name: &str, plotted: bool) {
         for signal in &mut self.plottable_signals {
-            if signal.message_id == message_id && signal.signal_name == signal_name {
+            if signal.frame_key == frame_key && signal.signal_name == signal_name {
                 signal.is_plotted = plotted;
                 break;
             }
@@ -138,7 +138,7 @@ impl SignalListWindow {
             // New message header?
             if signal.message_name != current_msg {
                 current_msg = signal.message_name.clone();
-                msg_open = ui.collapsing_header(&format!("{} (0x{:03X})", current_msg, signal.message_id), imgui::TreeNodeFlags::empty());
+                msg_open = ui.collapsing_header(&format!("{} (0x{:03X})", current_msg, signal.frame_key), imgui::TreeNodeFlags::empty());
             }
 
             if !msg_open {
@@ -257,7 +257,7 @@ impl SignalStatsWindow {
     pub fn render_content(&self, ui: &Ui) {
         if self.stats.is_empty() {
             ui.text("No signal data collected yet.");
-            ui.text("Load a CAN log and play it to collect statistics.");
+            ui.text("Load a FlexRay log and play it to collect statistics.");
             return;
         }
 

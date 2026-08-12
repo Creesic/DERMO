@@ -1,16 +1,19 @@
-//! Savestate JSON written by the GUI ("Save Savestate…") — shared with the MCP server.
+﻿//! Savestate JSON written by the GUI ("Save Savestate…") — shared with the MCP server.
 
 use serde::{Deserialize, Serialize};
 
 /// Snapshot of window layout, chart signals, bit visualizer quadrants, and file paths.
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Savestate {
+    #[serde(default, alias = "can_file_path")]
+    pub log_file_path: Option<String>,
     #[serde(default)]
-    pub can_file_path: Option<String>,
-    #[serde(default)]
-    pub dbc_file_path: Option<String>,
+    pub cluster_file_path: Option<String>,
     #[serde(default)]
     pub chart_signals: Vec<String>,
+    /// MCP AI watch list (`MCP Signals` panel / `dermo_set_mcp_watch_signals`).
+    #[serde(default)]
+    pub mcp_watch_signals: Vec<String>,
     /// Each quadrant: (msg_id, bus)
     #[serde(default)]
     pub bit_visualizer_quadrants: Vec<(u32, u8)>,

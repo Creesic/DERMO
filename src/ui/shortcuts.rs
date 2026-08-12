@@ -56,7 +56,7 @@ impl ShortcutManager {
             shift: false,
             alt: false,
             action: ShortcutAction::OpenFile,
-            description: "Open CAN Log".to_string(),
+            description: "Open FlexRay Log".to_string(),
         });
         self.register(Shortcut {
             key: PhysicalKey::Code(KeyCode::KeyD),
@@ -64,7 +64,7 @@ impl ShortcutManager {
             shift: false,
             alt: false,
             action: ShortcutAction::LoadDbc,
-            description: "Load DBC".to_string(),
+            description: "Load Cluster".to_string(),
         });
         self.register(Shortcut {
             key: PhysicalKey::Code(KeyCode::KeyS),
@@ -72,7 +72,7 @@ impl ShortcutManager {
             shift: false,
             alt: false,
             action: ShortcutAction::SaveDbc,
-            description: "Save DBC".to_string(),
+            description: "Save Cluster".to_string(),
         });
         self.register(Shortcut {
             key: PhysicalKey::Code(KeyCode::KeyE),
@@ -381,7 +381,7 @@ impl ExportDialog {
         ui.window("Export Data")
             .size([400.0, 250.0], Condition::FirstUseEver)
             .build(|| {
-                ui.text("Export CAN Log Data");
+                ui.text("Export FlexRay Log Data");
                 ui.separator();
 
                 // Export type - use integer for radio buttons
@@ -404,7 +404,7 @@ impl ExportDialog {
                 ui.checkbox("Include Decoded Signals", &mut self.include_decoded);
                 if ui.is_item_hovered() {
                     ui.tooltip(|| {
-                        ui.text("Requires DBC to be loaded");
+                        ui.text("Requires cluster to be loaded");
                     });
                 }
 
@@ -487,15 +487,15 @@ impl AboutDialog {
                 ui.text_colored([0.7, 0.7, 0.7, 1.0], format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.separator();
                 ui.text("Data Extraction and Real-Time Message Observer");
-                ui.text("A cross-platform CAN bus visualization tool");
-                ui.text("similar to comma.ai's Cabana.");
+                ui.text("A cross-platform FlexRay bus visualization tool");
+                ui.text("with Cabana-inspired log and chart workflows.");
                 ui.separator();
                 ui.text("Features:");
-                ui.bullet_text("CAN log playback and visualization");
-                ui.bullet_text("DBC file loading and editing");
+                ui.bullet_text("FlexRay log playback and visualization");
+                ui.bullet_text("Cluster file loading and editing");
                 ui.bullet_text("Multi-signal graphing");
                 ui.bullet_text("Timeline scrubbing");
-                ui.bullet_text("USB-CAN interface support");
+                ui.bullet_text("FlexTera UART live capture");
                 ui.separator();
                 ui.text("Built with Rust, ImGui, and Glow");
                 ui.separator();

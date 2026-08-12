@@ -1,17 +1,16 @@
-use rfd::FileDialog;
+﻿use rfd::FileDialog;
 use std::path::PathBuf;
 
-/// Supported file types for CAN data
-pub const CAN_FILE_FILTERS: &[(&str, &[&str])] = &[
-    ("CAN Logs (CSV, rlog)", &["csv", "rlog"]),
+/// Supported file types for FlexRay log data
+pub const LOG_FILE_FILTERS: &[(&str, &[&str])] = &[
+    ("FlexRay Logs (CSV)", &["csv"]),
     ("CSV Files", &["csv"]),
-    ("Cabana/openpilot rlog", &["rlog"]),
     ("All Files", &["*"]),
 ];
 
-/// Supported file types for DBC files
-pub const DBC_FILE_FILTERS: &[(&str, &[&str])] = &[
-    ("DBC Files", &["dbc"]),
+/// Supported file types for cluster files
+pub const CLUSTER_FILE_FILTERS: &[(&str, &[&str])] = &[
+    ("Cluster Files", &["json", "dbc"]),
     ("All Files", &["*"]),
 ];
 
@@ -26,38 +25,35 @@ pub const FIRMWARE_FILE_FILTERS: &[(&str, &[&str])] = &[
 pub struct FileDialogs;
 
 impl FileDialogs {
-    /// Open a file dialog for selecting a CAN log file
-    pub fn open_can_file() -> Option<PathBuf> {
+    /// Open a file dialog for selecting a FlexRay log file
+    pub fn open_log_file() -> Option<PathBuf> {
         FileDialog::new()
-            .add_filter("CAN Logs (CSV, rlog)", &["csv", "rlog"])
+            .add_filter("FlexRay Logs (CSV)", &["csv"])
             .add_filter("CSV Files", &["csv"])
-            .add_filter("Cabana/openpilot rlog", &["rlog"])
             .add_filter("All Files", &["*"])
-            .set_title("Open CAN Log File")
+            .set_title("Open FlexRay Log File")
             .pick_file()
     }
 
-    /// Open a folder dialog for selecting a Cabana session (folder with segment subfolders)
-    pub fn open_cabana_session_folder() -> Option<PathBuf> {
-        FileDialog::new()
-            .set_title("Open Cabana Session Folder")
-            .pick_folder()
+    /// Deprecated alias for `open_log_file`.
+    pub fn open_can_file() -> Option<PathBuf> {
+        Self::open_log_file()
     }
 
-    /// Open a file dialog for selecting a DBC file
-    pub fn open_dbc_file() -> Option<PathBuf> {
+    /// Open a file dialog for selecting a cluster file
+    pub fn open_cluster_file() -> Option<PathBuf> {
         FileDialog::new()
-            .add_filter("DBC Files", &["dbc"])
-            .set_title("Open DBC File")
+            .add_filter("Cluster Files", &["json", "dbc"])
+            .set_title("Open Cluster File")
             .pick_file()
     }
 
-    /// Open a file dialog for saving a DBC file
-    pub fn save_dbc_file() -> Option<PathBuf> {
+    /// Open a file dialog for saving a cluster file
+    pub fn save_cluster_file() -> Option<PathBuf> {
         FileDialog::new()
-            .add_filter("DBC Files", &["dbc"])
-            .set_title("Save DBC File")
-            .set_file_name("untitled.dbc")
+            .add_filter("Cluster Files", &["json", "dbc"])
+            .set_title("Save Cluster File")
+            .set_file_name("untitled.json")
             .save_file()
     }
 
@@ -81,12 +77,12 @@ impl FileDialogs {
             .save_file()
     }
 
-    /// Open multiple files for CAN logs
-    pub fn open_multiple_can_files() -> Option<Vec<PathBuf>> {
+    /// Open multiple files for FlexRay logs
+    pub fn open_multiple_log_files() -> Option<Vec<PathBuf>> {
         FileDialog::new()
             .add_filter("CSV Files", &["csv"])
             .add_filter("All Files", &["*"])
-            .set_title("Open CAN Log Files")
+            .set_title("Open FlexRay Log Files")
             .pick_files()
     }
 
@@ -127,8 +123,8 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn test_open_dbc_file_dialog() {
-        if let Some(path) = FileDialogs::open_dbc_file() {
+    fn test_open_cluster_file_dialog() {
+        if let Some(path) = FileDialogs::open_cluster_file() {
             println!("Selected file: {:?}", path);
         }
     }

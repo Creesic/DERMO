@@ -1,9 +1,9 @@
-use imgui::{ColorEditFlags, SelectableFlags, Ui, MouseButton};
+﻿use imgui::{ColorEditFlags, SelectableFlags, Ui, MouseButton};
 use chrono::{DateTime, Utc, Duration};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 
-use crate::core::DbcFile;
+use crate::core::ClusterFile;
 
 // --- Secondary recording time axis (single invariant) ---
 //
@@ -50,7 +50,7 @@ fn chart_toolbar_popup_open() -> bool {
 }
 
 /// Same decoded label as the bit visualizer's blue column: VAL_ enum text, or physical + unit.
-fn dbc_decoded_label_like_bitviz(dbc: &DbcFile, msg_id: u32, signal_name: &str, raw_i64: i64) -> Option<String> {
+fn dbc_decoded_label_like_bitviz(dbc: &ClusterFile, msg_id: u32, signal_name: &str, raw_i64: i64) -> Option<String> {
     let msg = dbc.get_message(msg_id)?;
     let sig = msg.signals.iter().find(|s| s.name == signal_name)?;
     if let Some(desc) = dbc
@@ -323,7 +323,7 @@ pub struct MultiSignalGraph {
     /// Seconds added to secondary timestamps when drawn on the primary time axis (alignment).
     pub secondary_alignment_offset_secs: f32,
     /// Legend live value: when key is in set, show DBC decoded (blue); otherwise gray `{:.4}` physical.
-    legend_value_show_dbc: HashSet<String>,
+    legend_value_show_cluster: HashSet<String>,
 }
 
 impl MultiSignalGraph {
@@ -347,7 +347,7 @@ impl MultiSignalGraph {
             data_end_time: None,
             secondary_log_loaded: false,
             secondary_alignment_offset_secs: 0.0,
-            legend_value_show_dbc: HashSet::new(),
+            legend_value_show_cluster: HashSet::new(),
         }
     }
 
@@ -467,7 +467,7 @@ impl MultiSignalGraph {
         self.series.remove(key);
         self.selected_signals.remove(key);
         self.shared_y_signals.remove(key);
-        self.legend_value_show_dbc.remove(key);
+        self.legend_value_show_cluster.remove(key);
     }
 
     /// Restore chart signals from savestate (keys like `signal@bus0` or `signal@bus0~B`)
@@ -527,7 +527,7 @@ impl MultiSignalGraph {
         self.series.clear();
         self.selected_signals.clear();
         self.shared_y_signals.clear();
-        self.legend_value_show_dbc.clear();
+        self.legend_value_show_cluster.clear();
     }
 
     /// Pick a palette color not already used by another series (falls back to generated hue).
@@ -574,7 +574,7 @@ impl MultiSignalGraph {
         chart_loop_enabled: bool,
         chart_loop_start: Option<DateTime<Utc>>,
         chart_loop_end: Option<DateTime<Utc>>,
-        dbc: Option<&DbcFile>,
+        dbc: Option<&ClusterFile>,
     ) {
         // Toolbar: +, Shared Y, Play controls, Timeline slider, Window slider — all on one row
         if ui.small_button("+") {
@@ -790,7 +790,7 @@ impl MultiSignalGraph {
         // Empty state
         if self.series.is_empty() {
             ui.spacing();
-            ui.text_wrapped("No signals charted. Click '+ Add Signal' to add signals from the DBC.");
+            ui.text_wrapped("No signals charted. Click '+ Add Signal' to add signals from the cluster.");
             ui.spacing();
             return;
         }
@@ -1667,7 +1667,7 @@ impl MultiSignalGraph {
         current_time: Option<DateTime<Utc>>,
         _time_start: DateTime<Utc>,
         _time_end: DateTime<Utc>,
-        dbc: Option<&DbcFile>,
+        dbc: Option<&ClusterFile>,
     ) {
         ui.separator();
         ui.text("Signals:");
@@ -1726,15 +1726,15 @@ impl MultiSignalGraph {
                     if let Some(ct) = current_time {
                         let align = self.secondary_align_duration(series.is_secondary);
                         if let Some((phys, raw)) = series.get_value_and_raw_at_primary_time(ct, align) {
-                            let mut show_dbc = self.legend_value_show_dbc.contains(name);
+                            let mut show_cluster = self.legend_value_show_cluster.contains(name);
                             let dbc_label = dbc.and_then(|d| {
                                 dbc_decoded_label_like_bitviz(d, series.msg_id, &series.name, raw)
                             });
-                            if show_dbc && dbc_label.is_none() {
+                            if show_cluster && dbc_label.is_none() {
                                 legend_stale_dbc_clear.push(name.clone());
-                                show_dbc = false;
+                                show_cluster = false;
                             }
-                            let (display, color): (String, [f32; 4]) = if show_dbc {
+                            let (display, color): (String, [f32; 4]) = if show_cluster {
                                 let text = dbc_label
                                     .clone()
                                     .unwrap_or_else(|| format!("{:.4}", phys));
@@ -1780,13 +1780,13 @@ impl MultiSignalGraph {
 
         // Apply changes after iteration
         for name in legend_stale_dbc_clear {
-            self.legend_value_show_dbc.remove(&name);
+            self.legend_value_show_cluster.remove(&name);
         }
         for name in legend_click_toggle {
-            if self.legend_value_show_dbc.contains(&name) {
-                self.legend_value_show_dbc.remove(&name);
+            if self.legend_value_show_cluster.contains(&name) {
+                self.legend_value_show_cluster.remove(&name);
             } else {
-                self.legend_value_show_dbc.insert(name);
+                self.legend_value_show_cluster.insert(name);
             }
         }
         for (name, new_color) in color_changes {

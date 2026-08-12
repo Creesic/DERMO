@@ -1,4 +1,4 @@
-//! MCP server: stdio (`dermo_mcp` binary) and optional embedded Streamable HTTP in the GUI.
+﻿//! MCP server: stdio (`dermo_mcp` binary) and optional embedded Streamable HTTP in the GUI.
 //!
 //! Configure the CLI: `cargo run --bin dermo_mcp`. Embedded server: **Plugins → MCP server…**.
 
@@ -6,11 +6,14 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use crate::core::CanMessage;
-use crate::core::dbc::{DbcFile, DbcSignal};
+use chrono::{DateTime, Utc};
+
+use crate::core::FrMessage;
+use crate::core::cluster::{ClusterFile, ClusterSignal};
 use crate::decode::SignalDecoder;
 use crate::input::{self, FileLimitedResult, InputFormat};
 use crate::savestate::Savestate;
+use crate::ui::multi_graph::parse_signal_chart_key;
 use axum::Router;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -27,13 +30,59 @@ use serde::Serialize;
 
 const LAYOUT_INI_PREVIEW_CHARS: usize = 4_096;
 
+/// Queued from MCP tools; the main thread drains into [`crate::playback::PlaybackEngine`].
+#[derive(Debug)]
+pub enum McpPlaybackCommand {
+    SeekTime(DateTime<Utc>),
+    /// 0.0 = log start time, 1.0 = end time (linear in time, not index).
+    SeekNormalized(f64),
+    SeekIndex(usize),
+    StepForward(usize),
+    StepBack(usize),
+    Pause,
+    Play,
+}
+
+/// Last-known playback state copied from the GUI for MCP reads (embedded server).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct McpPlaybackSnapshot {
+    pub current_time_rfc3339: Option<String>,
+    pub position_index: usize,
+    pub total_messages: usize,
+    pub start_time_rfc3339: Option<String>,
+    pub end_time_rfc3339: Option<String>,
+    pub is_playing: bool,
+    /// Fraction along the log time span [0,1], if start/end exist.
+    pub normalized_position: Option<f64>,
+}
+
 /// Live snapshot of the DERMO GUI session for the embedded MCP server (updated when CAN/DBC changes).
-#[derive(Default)]
 pub struct McpAppContext {
-    pub can_path: Option<String>,
-    pub messages: Vec<CanMessage>,
-    pub dbc_path: Option<String>,
-    pub dbc: Option<DbcFile>,
+    pub log_path: Option<String>,
+    pub messages: Vec<FrMessage>,
+    pub cluster_path: Option<String>,
+    pub dbc: Option<ClusterFile>,
+    /// Chart keys (`RPM@bus0`) or plain signal names — shared with the GUI session.
+    pub mcp_watch_signals: Arc<Mutex<Vec<String>>>,
+    pub playback_snapshot: McpPlaybackSnapshot,
+    pub playback_commands: Arc<Mutex<Vec<McpPlaybackCommand>>>,
+    /// True when this context is owned by the DERMO GUI (playback control + live snapshot).
+    pub gui_session: bool,
+}
+
+impl Default for McpAppContext {
+    fn default() -> Self {
+        Self {
+            log_path: None,
+            messages: Vec::new(),
+            cluster_path: None,
+            dbc: None,
+            mcp_watch_signals: Arc::new(Mutex::new(Vec::new())),
+            playback_snapshot: McpPlaybackSnapshot::default(),
+            playback_commands: Arc::new(Mutex::new(Vec::new())),
+            gui_session: false,
+        }
+    }
 }
 
 pub type McpAppContextHandle = Arc<Mutex<McpAppContext>>;
@@ -61,7 +110,7 @@ struct SummarizeDbcArgs {
 struct CanSampleArgs {
     #[serde(default)]
     #[schemars(
-        description = "Path to a CAN log (CSV, rlog, or Cabana). Omit or empty = use the log currently loaded in DERMO (embedded server only)."
+        description = "Path to a FlexRay log (CSV). Omit or empty = use the log currently loaded in DERMO (embedded server only)."
     )]
     path: Option<String>,
     #[serde(default)]
@@ -71,12 +120,12 @@ struct CanSampleArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct DecodeSampleArgs {
-    #[serde(default)]
-    #[schemars(description = "Path to CAN log. Omit or empty = DERMO session (embedded only).")]
-    can_log_path: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "Path to DBC file. Omit or empty = DERMO session (embedded only).")]
-    dbc_path: Option<String>,
+    #[serde(default, alias = "can_log_path")]
+    #[schemars(description = "Path to FlexRay log (CSV). Omit or empty = DERMO session (embedded only).")]
+    log_path: Option<String>,
+    #[serde(default, alias = "dbc_path")]
+    #[schemars(description = "Path to cluster file. Omit or empty = DERMO session (embedded only).")]
+    cluster_path: Option<String>,
     #[serde(default)]
     #[schemars(description = "Maximum frames to decode (default 500).")]
     max_messages: Option<usize>,
@@ -84,12 +133,12 @@ struct DecodeSampleArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SignalTimeseriesArgs {
-    #[serde(default)]
-    #[schemars(description = "Path to CAN log. Omit or empty = DERMO session (embedded only).")]
-    can_log_path: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "Path to DBC file. Omit or empty = DERMO session (embedded only).")]
-    dbc_path: Option<String>,
+    #[serde(default, alias = "can_log_path")]
+    #[schemars(description = "Path to FlexRay log (CSV). Omit or empty = DERMO session (embedded only).")]
+    log_path: Option<String>,
+    #[serde(default, alias = "dbc_path")]
+    #[schemars(description = "Path to cluster file. Omit or empty = DERMO session (embedded only).")]
+    cluster_path: Option<String>,
     #[schemars(description = "DBC signal name (exact match).")]
     signal_name: String,
     #[serde(default)]
@@ -103,7 +152,7 @@ struct SignalTimeseriesArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct IdHistogramArgs {
     #[serde(default)]
-    #[schemars(description = "Path to CAN log. Omit or empty = DERMO session (embedded only).")]
+    #[schemars(description = "Path to FlexRay log (CSV). Omit or empty = DERMO session (embedded only).")]
     path: Option<String>,
     #[serde(default)]
     #[schemars(description = "Max frames to count (default 50000).")]
@@ -112,11 +161,12 @@ struct IdHistogramArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct LookupMessageArgs {
-    #[serde(default)]
-    #[schemars(description = "Path to DBC file. Omit or empty = DERMO session (embedded only).")]
-    dbc_path: Option<String>,
-    #[schemars(description = "CAN ID: decimal or hex with 0x prefix (e.g. 291 or 0x123).")]
-    can_id: String,
+    #[serde(default, alias = "dbc_path")]
+    #[schemars(description = "Path to cluster file. Omit or empty = DERMO session (embedded only).")]
+    cluster_path: Option<String>,
+    #[serde(alias = "can_id")]
+    #[schemars(description = "Frame key: decimal or hex with 0x prefix (slot, legacy ID, or full frame_key).")]
+    frame_key: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -127,11 +177,12 @@ struct ValidatePathsArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FilterFramesArgs {
-    #[serde(default)]
-    #[schemars(description = "Path to CAN log. Omit or empty = DERMO session (embedded only).")]
-    can_log_path: Option<String>,
-    #[schemars(description = "CAN IDs to include (decimal).")]
-    can_ids: Vec<u32>,
+    #[serde(default, alias = "can_log_path")]
+    #[schemars(description = "Path to FlexRay log (CSV). Omit or empty = DERMO session (embedded only).")]
+    log_path: Option<String>,
+    #[serde(alias = "can_ids")]
+    #[schemars(description = "Frame keys to include (decimal or hex-encoded u32).")]
+    frame_keys: Vec<u32>,
     #[serde(default)]
     #[schemars(description = "If set, only this bus.")]
     bus: Option<u8>,
@@ -142,13 +193,13 @@ struct FilterFramesArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SignalStatsArgs {
-    #[serde(default)]
-    #[schemars(description = "Path to CAN log. Omit or empty = DERMO session (embedded only).")]
-    can_log_path: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "Path to DBC file. Omit or empty = DERMO session (embedded only).")]
-    dbc_path: Option<String>,
-    #[schemars(description = "DBC signal name (exact match).")]
+    #[serde(default, alias = "can_log_path")]
+    #[schemars(description = "Path to FlexRay log (CSV). Omit or empty = DERMO session (embedded only).")]
+    log_path: Option<String>,
+    #[serde(default, alias = "dbc_path")]
+    #[schemars(description = "Path to cluster file. Omit or empty = DERMO session (embedded only).")]
+    cluster_path: Option<String>,
+    #[schemars(description = "Cluster signal name (exact match).")]
     signal_name: String,
     #[serde(default)]
     bus: Option<u8>,
@@ -169,10 +220,67 @@ struct CompareLogsArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct DbcDiffArgs {
-    #[schemars(description = "First DBC path.")]
-    dbc_path_a: String,
-    #[schemars(description = "Second DBC path.")]
-    dbc_path_b: String,
+    #[serde(alias = "dbc_path_a")]
+    #[schemars(description = "First cluster file path.")]
+    cluster_path_a: String,
+    #[serde(alias = "dbc_path_b")]
+    #[schemars(description = "Second cluster file path.")]
+    cluster_path_b: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SeekPlaybackArgs {
+    #[serde(default)]
+    #[schemars(description = "RFC3339 timestamp to seek to.")]
+    time_iso: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "0.0 = start of log time, 1.0 = end (linear in time).")]
+    normalized: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "Message index in the primary log.")]
+    message_index: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Seconds to add to current playhead (negative ok).")]
+    delta_seconds: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct StepPlaybackArgs {
+    #[serde(default)]
+    #[schemars(description = "Frame steps (default 1).")]
+    count: Option<usize>,
+    /// When false, step backward.
+    #[serde(default = "default_step_forward")]
+    forward: bool,
+}
+
+fn default_step_forward() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PlaybackTransportArgs {
+    /// `pause` or `play`
+    action: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SetMcpWatchSignalsArgs {
+    /// Chart keys (`RPM@bus0`) or plain signal names (matches last on any bus).
+    signals: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SnapshotWatchArgs {
+    #[serde(default, alias = "can_log_path")]
+    #[schemars(description = "FlexRay log path (CSV); omit when using embedded DERMO session.")]
+    log_path: Option<String>,
+    #[serde(default, alias = "dbc_path")]
+    #[schemars(description = "Cluster file path; omit when using embedded session.")]
+    cluster_path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Signals to sample; omit to use the GUI MCP watch list.")]
+    signal_keys: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -200,7 +308,7 @@ fn read_savestate_json(path: &str) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(&out)?)
 }
 
-fn summarize_dbc_value(dbc: &DbcFile, data_source: &'static str) -> anyhow::Result<String> {
+fn summarize_dbc_value(dbc: &ClusterFile, data_source: &'static str) -> anyhow::Result<String> {
     #[derive(Serialize)]
     struct MsgOut {
         id: String,
@@ -215,7 +323,7 @@ fn summarize_dbc_value(dbc: &DbcFile, data_source: &'static str) -> anyhow::Resu
         messages.push(MsgOut {
             id: format!("0x{:X}", m.id),
             name: m.name.clone(),
-            dlc: m.size,
+            dlc: m.size(),
             signal_count: signals.len(),
             signals,
         });
@@ -241,7 +349,7 @@ fn summarize_dbc_value(dbc: &DbcFile, data_source: &'static str) -> anyhow::Resu
 }
 
 fn summarize_dbc_json(path: &str) -> anyhow::Result<String> {
-    let dbc = DbcFile::load(path)?;
+    let dbc = ClusterFile::load(path)?;
     summarize_dbc_value(&dbc, "file")
 }
 
@@ -249,7 +357,7 @@ fn can_log_overview_data(
     path_display: String,
     format: &'static str,
     data_source: &'static str,
-    messages: &[CanMessage],
+    messages: &[FrMessage],
     truncated: bool,
     total_in_file: Option<usize>,
 ) -> anyhow::Result<String> {
@@ -268,7 +376,7 @@ fn can_log_overview_data(
         returned_frames: usize,
         truncated: bool,
         total_frames_in_file: Option<usize>,
-        unique_can_ids: usize,
+        unique_frame_keys: usize,
         time_first: Option<String>,
         time_last: Option<String>,
     }
@@ -279,7 +387,7 @@ fn can_log_overview_data(
         returned_frames: messages.len(),
         truncated,
         total_frames_in_file: total_in_file,
-        unique_can_ids: ids.len(),
+        unique_frame_keys: ids.len(),
         time_first: time_first.map(|t| t.to_rfc3339()),
         time_last: time_last.map(|t| t.to_rfc3339()),
     };
@@ -287,8 +395,8 @@ fn can_log_overview_data(
 }
 
 fn decode_sample_from_loaded(
-    messages: &[CanMessage],
-    dbc: &DbcFile,
+    messages: &[FrMessage],
+    dbc: &ClusterFile,
     data_source: &'static str,
 ) -> anyhow::Result<String> {
     let mut dec = SignalDecoder::new();
@@ -340,23 +448,23 @@ fn decode_sample_from_loaded(
     })?)
 }
 
-fn parse_can_id_str(s: &str) -> anyhow::Result<u32> {
+fn parse_frame_key_str(s: &str) -> anyhow::Result<u32> {
     let s = s.trim();
     if s.is_empty() {
-        anyhow::bail!("empty CAN id");
+        anyhow::bail!("empty frame key");
     }
     if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(rest, 16).map_err(|e| anyhow::anyhow!("invalid hex CAN id: {e}"))
+        u32::from_str_radix(rest, 16).map_err(|e| anyhow::anyhow!("invalid hex frame key: {e}"))
     } else {
         s.parse::<u32>()
-            .map_err(|e| anyhow::anyhow!("invalid decimal CAN id: {e}"))
+            .map_err(|e| anyhow::anyhow!("invalid decimal frame key: {e}"))
     }
 }
 
 fn collect_signal_points_loaded(
-    messages: &[CanMessage],
+    messages: &[FrMessage],
     log_truncated: bool,
-    dbc: &DbcFile,
+    dbc: &ClusterFile,
     signal_name: &str,
     bus: Option<u8>,
 ) -> anyhow::Result<(Vec<(String, f64, u64)>, bool)> {
@@ -379,10 +487,10 @@ fn collect_signal_points_loaded(
 }
 
 fn resolve_can_messages(
-    ctx: Option<&McpAppContextHandle>,
+    ctx: &McpAppContextHandle,
     path: Option<&str>,
     max: usize,
-) -> anyhow::Result<(Vec<CanMessage>, bool, Option<usize>, String, &'static str, &'static str)> {
+) -> anyhow::Result<(Vec<FrMessage>, bool, Option<usize>, String, &'static str, &'static str)> {
     let max = max.max(1);
     if let Some(p) = path.filter(|s| !s.is_empty()) {
         let FileLimitedResult {
@@ -396,8 +504,6 @@ fn resolve_can_messages(
         })?;
         let format = match input::detect_format(&header) {
             InputFormat::Csv => "csv",
-            InputFormat::Rlog => "rlog_bz2",
-            InputFormat::CabanaRlog => "cabana_rlog",
             InputFormat::Unknown => "unknown",
         };
         return Ok((
@@ -409,17 +515,12 @@ fn resolve_can_messages(
             "file",
         ));
     }
-    let Some(c) = ctx else {
-        anyhow::bail!(
-            "Provide a CAN log path, or run the MCP server from DERMO (Plugins → MCP server) with a log loaded."
-        );
-    };
-    let g = c
+    let g = ctx
         .lock()
         .map_err(|_| anyhow::anyhow!("MCP session lock poisoned"))?;
     if g.messages.is_empty() {
         anyhow::bail!(
-            "No CAN log loaded in DERMO. Open a log file first, or pass an explicit path."
+            "No FlexRay log loaded in DERMO. Open a log file first, or pass an explicit path."
         );
     }
     let total = g.messages.len();
@@ -427,7 +528,7 @@ fn resolve_can_messages(
     let truncated = total > take;
     let messages = g.messages[..take].to_vec();
     let label = g
-        .can_path
+        .log_path
         .clone()
         .unwrap_or_else(|| "(DERMO in-memory log)".to_string());
     Ok((
@@ -441,34 +542,29 @@ fn resolve_can_messages(
 }
 
 fn resolve_dbc_optional(
-    ctx: Option<&McpAppContextHandle>,
+    ctx: &McpAppContextHandle,
     path: Option<&str>,
-) -> anyhow::Result<(DbcFile, &'static str)> {
+) -> anyhow::Result<(ClusterFile, &'static str)> {
     if let Some(p) = path.filter(|s| !s.is_empty()) {
-        return DbcFile::load(p).map(|d| (d, "file"));
+        return ClusterFile::load(p).map(|d| (d, "file"));
     }
-    let Some(c) = ctx else {
-        anyhow::bail!(
-            "Provide dbc_path, or use DERMO's embedded MCP with a DBC loaded in the app."
-        );
-    };
-    let g = c
+    let g = ctx
         .lock()
         .map_err(|_| anyhow::anyhow!("MCP session lock poisoned"))?;
     let Some(dbc) = g.dbc.clone() else {
-        anyhow::bail!("No DBC loaded in DERMO. Open a DBC file first, or pass an explicit dbc_path.");
+        anyhow::bail!("No cluster loaded in DERMO. Open a cluster file first, or pass an explicit cluster_path.");
     };
     Ok((dbc, "dermo_session"))
 }
 
 fn signal_timeseries_json(
     args: &SignalTimeseriesArgs,
-    app_ctx: Option<&McpAppContextHandle>,
+    app_ctx: &McpAppContextHandle,
 ) -> anyhow::Result<String> {
     let max = args.max_messages.unwrap_or(20_000);
     let (messages, truncated, _, _, _, _) =
-        resolve_can_messages(app_ctx, nonempty_opt(&args.can_log_path), max)?;
-    let (dbc, _) = resolve_dbc_optional(app_ctx, nonempty_opt(&args.dbc_path))?;
+        resolve_can_messages(app_ctx, nonempty_opt(&args.log_path), max)?;
+    let (dbc, _) = resolve_dbc_optional(app_ctx, nonempty_opt(&args.cluster_path))?;
     let (points, _) = collect_signal_points_loaded(
         &messages,
         truncated,
@@ -508,12 +604,12 @@ fn signal_timeseries_json(
 
 fn signal_stats_json(
     args: &SignalStatsArgs,
-    app_ctx: Option<&McpAppContextHandle>,
+    app_ctx: &McpAppContextHandle,
 ) -> anyhow::Result<String> {
     let max = args.max_messages.unwrap_or(20_000);
     let (messages, log_truncated, _, _, _, _) =
-        resolve_can_messages(app_ctx, nonempty_opt(&args.can_log_path), max)?;
-    let (dbc, _) = resolve_dbc_optional(app_ctx, nonempty_opt(&args.dbc_path))?;
+        resolve_can_messages(app_ctx, nonempty_opt(&args.log_path), max)?;
+    let (dbc, _) = resolve_dbc_optional(app_ctx, nonempty_opt(&args.cluster_path))?;
     let (points, truncated) = collect_signal_points_loaded(
         &messages,
         log_truncated,
@@ -569,7 +665,7 @@ fn stats_f64(values: &[f64]) -> (f64, f64, f64, f64) {
 
 fn id_histogram_json(
     path: Option<&str>,
-    app_ctx: Option<&McpAppContextHandle>,
+    app_ctx: &McpAppContextHandle,
     max_messages: usize,
 ) -> anyhow::Result<String> {
     let max_messages = max_messages.clamp(1, 100_000);
@@ -634,12 +730,12 @@ fn id_histogram_json(
 }
 
 fn lookup_message_json(
-    dbc_path: Option<&str>,
-    app_ctx: Option<&McpAppContextHandle>,
-    can_id: &str,
+    cluster_path: Option<&str>,
+    app_ctx: &McpAppContextHandle,
+    frame_key: &str,
 ) -> anyhow::Result<String> {
-    let id = parse_can_id_str(can_id)?;
-    let (dbc, _) = resolve_dbc_optional(app_ctx, dbc_path)?;
+    let id = parse_frame_key_str(frame_key)?;
+    let (dbc, _) = resolve_dbc_optional(app_ctx, cluster_path)?;
     let Some(msg) = dbc.get_message(id) else {
         #[derive(Serialize)]
         struct Miss {
@@ -656,15 +752,15 @@ fn lookup_message_json(
     #[derive(Serialize)]
     struct SigOut {
         name: String,
-        start_bit: u8,
-        bit_length: u8,
+        start_bit: u16,
+        bit_length: u16,
         byte_order: String,
         value_type: String,
         factor: f64,
         offset: f64,
         unit: Option<String>,
     }
-    fn sig_out(s: &DbcSignal) -> SigOut {
+    fn sig_out(s: &ClusterSignal) -> SigOut {
         SigOut {
             name: s.name.clone(),
             start_bit: s.start_bit,
@@ -690,7 +786,7 @@ fn lookup_message_json(
         id_hex: format!("0x{:X}", msg.id),
         id: msg.id,
         name: msg.name.clone(),
-        dlc: msg.size,
+        dlc: msg.size(),
         signals: msg.signals.iter().map(sig_out).collect(),
     };
     Ok(serde_json::to_string_pretty(&out)?)
@@ -724,8 +820,6 @@ fn validate_paths_json(paths: &[String]) -> anyhow::Result<String> {
                             fmt = Some(
                                 match input::detect_format(&header) {
                                     InputFormat::Csv => "csv",
-                                    InputFormat::Rlog => "rlog_bz2",
-                                    InputFormat::CabanaRlog => "cabana_rlog",
                                     InputFormat::Unknown => "unknown",
                                 }
                                 .to_string(),
@@ -756,19 +850,19 @@ fn validate_paths_json(paths: &[String]) -> anyhow::Result<String> {
 }
 
 fn filter_frames_json(
-    can_log_path: Option<&str>,
-    app_ctx: Option<&McpAppContextHandle>,
-    can_ids: &[u32],
+    log_path: Option<&str>,
+    app_ctx: &McpAppContextHandle,
+    frame_keys: &[u32],
     bus: Option<u8>,
     max_frames: usize,
 ) -> anyhow::Result<String> {
     let max_frames = max_frames.clamp(1, 10_000);
-    let id_set: HashSet<u32> = can_ids.iter().copied().collect();
+    let id_set: HashSet<u32> = frame_keys.iter().copied().collect();
     if id_set.is_empty() {
-        anyhow::bail!("can_ids must not be empty");
+        anyhow::bail!("frame_keys must not be empty");
     }
     let (messages, truncated, total_in_file, _, _, data_source) =
-        resolve_can_messages(app_ctx, can_log_path, 100_000)?;
+        resolve_can_messages(app_ctx, log_path, 100_000)?;
     #[derive(Serialize)]
     struct FrameOut {
         timestamp: String,
@@ -888,8 +982,8 @@ fn compare_logs_json(path_a: &str, path_b: &str, max_messages: usize) -> anyhow:
 }
 
 fn dbc_diff_json(a: &str, b: &str) -> anyhow::Result<String> {
-    let da = DbcFile::load(a)?;
-    let db = DbcFile::load(b)?;
+    let da = ClusterFile::load(a)?;
+    let db = ClusterFile::load(b)?;
     let ids_a: HashSet<u32> = da.messages.iter().map(|m| m.id).collect();
     let ids_b: HashSet<u32> = db.messages.iter().map(|m| m.id).collect();
     let only_ids_a: Vec<u32> = ids_a.difference(&ids_b).copied().collect();
@@ -968,7 +1062,7 @@ fn dbc_diff_json(a: &str, b: &str) -> anyhow::Result<String> {
 
 fn can_log_overview_mcp(
     path: Option<&str>,
-    app_ctx: Option<&McpAppContextHandle>,
+    app_ctx: &McpAppContextHandle,
     max_messages: usize,
 ) -> anyhow::Result<String> {
     let max_messages = max_messages.max(1);
@@ -986,12 +1080,12 @@ fn can_log_overview_mcp(
 
 fn decode_sample_mcp(
     args: &DecodeSampleArgs,
-    app_ctx: Option<&McpAppContextHandle>,
+    app_ctx: &McpAppContextHandle,
 ) -> anyhow::Result<String> {
     let max = args.max_messages.unwrap_or(500).clamp(1, 10_000);
     let (messages, _, _, _, _, ds_can) =
-        resolve_can_messages(app_ctx, nonempty_opt(&args.can_log_path), max)?;
-    let (dbc, ds_dbc) = resolve_dbc_optional(app_ctx, nonempty_opt(&args.dbc_path))?;
+        resolve_can_messages(app_ctx, nonempty_opt(&args.log_path), max)?;
+    let (dbc, ds_dbc) = resolve_dbc_optional(app_ctx, nonempty_opt(&args.cluster_path))?;
     let data_source: &'static str = match (ds_can, ds_dbc) {
         ("dermo_session", "dermo_session") => "dermo_session",
         ("file", "file") => "file",
@@ -1000,10 +1094,116 @@ fn decode_sample_mcp(
     decode_sample_from_loaded(&messages, &dbc, data_source)
 }
 
+#[derive(Serialize)]
+struct McpWatchSignalRow {
+    key: String,
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    physical_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_value: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
+}
+
+/// Last decoded value per watch key at or before the playhead index (primary log only).
+fn snapshot_mcp_watch_at_playhead(
+    messages: &[FrMessage],
+    position_index: usize,
+    dbc: &ClusterFile,
+    keys: &[String],
+) -> Vec<McpWatchSignalRow> {
+    let mut dec = SignalDecoder::new();
+    dec.set_dbc(dbc.clone());
+    let take_n = if messages.is_empty() {
+        0
+    } else {
+        (position_index + 1).min(messages.len())
+    };
+    let mut last_plain: HashMap<String, crate::decode::DecodedSignal> = HashMap::new();
+    let mut last_bus: HashMap<(String, u8), crate::decode::DecodedSignal> = HashMap::new();
+    for m in messages.iter().take(take_n) {
+        for s in dec.decode_message(m) {
+            last_plain.insert(s.name.clone(), s.clone());
+            last_bus.insert((s.name.clone(), m.bus), s);
+        }
+    }
+
+    keys.iter()
+        .map(|key| {
+            if key.ends_with("~B") {
+                return McpWatchSignalRow {
+                    key: key.clone(),
+                    found: false,
+                    error: Some(
+                        "secondary (~B) signals are not available via MCP (primary log only)"
+                            .to_string(),
+                    ),
+                    timestamp: None,
+                    physical_value: None,
+                    raw_value: None,
+                    unit: None,
+                };
+            }
+            let hit = if let Some((name, bus, _sec)) = parse_signal_chart_key(key) {
+                last_bus.get(&(name.to_string(), bus)).cloned()
+            } else {
+                last_plain.get(key.as_str()).cloned()
+            };
+            if let Some(s) = hit {
+                McpWatchSignalRow {
+                    key: key.clone(),
+                    found: true,
+                    error: None,
+                    timestamp: Some(s.timestamp.to_rfc3339()),
+                    physical_value: Some(s.physical_value),
+                    raw_value: Some(s.raw_value),
+                    unit: s.unit.clone(),
+                }
+            } else {
+                McpWatchSignalRow {
+                    key: key.clone(),
+                    found: false,
+                    error: None,
+                    timestamp: None,
+                    physical_value: None,
+                    raw_value: None,
+                    unit: None,
+                }
+            }
+        })
+        .collect()
+}
+
+fn snapshot_mcp_watch_json(
+    messages: &[FrMessage],
+    position_index: usize,
+    dbc: &ClusterFile,
+    keys: &[String],
+    playhead_time: Option<DateTime<Utc>>,
+) -> anyhow::Result<String> {
+    #[derive(Serialize)]
+    struct Out {
+        playhead_time_rfc3339: Option<String>,
+        position_index: usize,
+        signals: Vec<McpWatchSignalRow>,
+    }
+    let out = Out {
+        playhead_time_rfc3339: playhead_time.map(|t| t.to_rfc3339()),
+        position_index,
+        signals: snapshot_mcp_watch_at_playhead(messages, position_index, dbc, keys),
+    };
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
 #[derive(Clone)]
 pub struct DermoMcp {
     tool_router: ToolRouter<Self>,
-    app_context: Option<McpAppContextHandle>,
+    app_context: McpAppContextHandle,
 }
 
 #[tool_router]
@@ -1011,7 +1211,7 @@ impl DermoMcp {
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
-            app_context: None,
+            app_context: Arc::new(Mutex::new(McpAppContext::default())),
         }
     }
 
@@ -1019,12 +1219,26 @@ impl DermoMcp {
     pub fn with_app_context(ctx: McpAppContextHandle) -> Self {
         Self {
             tool_router: Self::tool_router(),
-            app_context: Some(ctx),
+            app_context: ctx,
         }
     }
 
-    fn ctx(&self) -> Option<&McpAppContextHandle> {
-        self.app_context.as_ref()
+    fn enqueue_playback_cmd(&self, cmd: McpPlaybackCommand) -> Result<(), String> {
+        let g = self
+            .app_context
+            .lock()
+            .map_err(|_| "MCP session lock poisoned".to_string())?;
+        if !g.gui_session {
+            return Err(
+                "Playback control requires the MCP server started from DERMO (Plugins → MCP server)."
+                    .to_string(),
+            );
+        }
+        g.playback_commands
+            .lock()
+            .map_err(|_| "MCP command queue lock poisoned".to_string())?
+            .push(cmd);
+        Ok(())
     }
 
     #[tool(
@@ -1051,7 +1265,7 @@ impl DermoMcp {
         if let Some(p) = nonempty_opt(&args.path) {
             summarize_dbc_json(p).map_err(|e| e.to_string())
         } else {
-            let (dbc, src) = resolve_dbc_optional(self.ctx(), None).map_err(|e| e.to_string())?;
+            let (dbc, src) = resolve_dbc_optional(&self.app_context, None).map_err(|e| e.to_string())?;
             let ds = if src == "dermo_session" {
                 "dermo_session"
             } else {
@@ -1063,64 +1277,64 @@ impl DermoMcp {
 
     #[tool(
         name = "dermo_can_log_overview",
-        description = "Load up to N CAN frames from a log (CSV / rlog / Cabana), report format, time span, unique IDs, and whether more frames exist. Omit path to use the log currently loaded in DERMO (embedded server).",
-        annotations(title = "CAN log overview", read_only_hint = true)
+        description = "Load up to N FlexRay frames from a CSV log; report format, time span, unique frame keys, and whether more frames exist. Omit path to use the log currently loaded in DERMO (embedded server).",
+        annotations(title = "FlexRay log overview", read_only_hint = true)
     )]
     async fn dermo_can_log_overview(
         &self,
         Parameters(args): Parameters<CanSampleArgs>,
     ) -> Result<String, String> {
         let max = args.max_messages.unwrap_or(2000);
-        can_log_overview_mcp(nonempty_opt(&args.path), self.ctx(), max).map_err(|e| e.to_string())
+        can_log_overview_mcp(nonempty_opt(&args.path), &self.app_context, max).map_err(|e| e.to_string())
     }
 
     #[tool(
         name = "dermo_decode_can_sample",
-        description = "Decode up to N frames from a CAN log using a DBC (physical values via DERMO's decoder). Omit paths to use DERMO's current log and DBC (embedded server).",
-        annotations(title = "Decode CAN sample", read_only_hint = true)
+        description = "Decode up to N frames from a FlexRay CSV log using a cluster file. Omit paths to use DERMO's current session (embedded server).",
+        annotations(title = "Decode FlexRay sample", read_only_hint = true)
     )]
     async fn dermo_decode_can_sample(
         &self,
         Parameters(args): Parameters<DecodeSampleArgs>,
     ) -> Result<String, String> {
-        decode_sample_mcp(&args, self.ctx()).map_err(|e| e.to_string())
+        decode_sample_mcp(&args, &self.app_context).map_err(|e| e.to_string())
     }
 
     #[tool(
         name = "dermo_signal_timeseries",
-        description = "Extract (timestamp, physical, raw) samples for one DBC signal name over a bounded CAN log scan. Omit log/dbc paths to use DERMO's current session (embedded server).",
+        description = "Extract (timestamp, physical, raw) samples for one cluster signal over a bounded FlexRay log scan. Omit paths to use DERMO's current session (embedded server).",
         annotations(title = "Signal timeseries", read_only_hint = true)
     )]
     async fn dermo_signal_timeseries(
         &self,
         Parameters(args): Parameters<SignalTimeseriesArgs>,
     ) -> Result<String, String> {
-        signal_timeseries_json(&args, self.ctx()).map_err(|e| e.to_string())
+        signal_timeseries_json(&args, &self.app_context).map_err(|e| e.to_string())
     }
 
     #[tool(
         name = "dermo_id_histogram",
-        description = "Count frames per (CAN ID, bus) over a bounded sample; includes approximate Hz using log time span. Omit path to use DERMO's current log (embedded server).",
-        annotations(title = "ID histogram", read_only_hint = true)
+        description = "Count frames per (frame_key, bus) over a bounded sample; includes approximate Hz using log time span. Omit path to use DERMO's current log (embedded server).",
+        annotations(title = "Frame key histogram", read_only_hint = true)
     )]
     async fn dermo_id_histogram(
         &self,
         Parameters(args): Parameters<IdHistogramArgs>,
     ) -> Result<String, String> {
         let max = args.max_messages.unwrap_or(50_000);
-        id_histogram_json(nonempty_opt(&args.path), self.ctx(), max).map_err(|e| e.to_string())
+        id_histogram_json(nonempty_opt(&args.path), &self.app_context, max).map_err(|e| e.to_string())
     }
 
     #[tool(
         name = "dermo_lookup_message",
-        description = "Look up one CAN ID in a DBC: message name, DLC, and signal definitions (no log required). Omit dbc_path to use the DBC loaded in DERMO (embedded server).",
-        annotations(title = "Lookup DBC message", read_only_hint = true)
+        description = "Look up one frame_key in a cluster file: frame name, payload length, and signal definitions (no log required). Omit cluster_path to use the cluster loaded in DERMO (embedded server).",
+        annotations(title = "Lookup cluster frame", read_only_hint = true)
     )]
     async fn dermo_lookup_message(
         &self,
         Parameters(args): Parameters<LookupMessageArgs>,
     ) -> Result<String, String> {
-        lookup_message_json(nonempty_opt(&args.dbc_path), self.ctx(), &args.can_id)
+        lookup_message_json(nonempty_opt(&args.cluster_path), &self.app_context, &args.frame_key)
             .map_err(|e| e.to_string())
     }
 
@@ -1138,8 +1352,8 @@ impl DermoMcp {
 
     #[tool(
         name = "dermo_filter_frames",
-        description = "Return raw frames (timestamp, bus, id, data hex) matching CAN IDs; caps output rows.",
-        annotations(title = "Filter CAN frames", read_only_hint = true)
+        description = "Return raw frames (timestamp, bus, frame_key, data hex) matching frame_keys; caps output rows.",
+        annotations(title = "Filter FlexRay frames", read_only_hint = true)
     )]
     async fn dermo_filter_frames(
         &self,
@@ -1147,9 +1361,9 @@ impl DermoMcp {
     ) -> Result<String, String> {
         let max = args.max_frames.unwrap_or(500);
         filter_frames_json(
-            nonempty_opt(&args.can_log_path),
-            self.ctx(),
-            &args.can_ids,
+            nonempty_opt(&args.log_path),
+            &self.app_context,
+            &args.frame_keys,
             args.bus,
             max,
         )
@@ -1165,13 +1379,13 @@ impl DermoMcp {
         &self,
         Parameters(args): Parameters<SignalStatsArgs>,
     ) -> Result<String, String> {
-        signal_stats_json(&args, self.ctx()).map_err(|e| e.to_string())
+        signal_stats_json(&args, &self.app_context).map_err(|e| e.to_string())
     }
 
     #[tool(
         name = "dermo_compare_logs",
-        description = "Compare two CAN logs (bounded sample each): unique (ID,bus) keys only in A, only in B, or both.",
-        annotations(title = "Compare CAN logs", read_only_hint = true)
+        description = "Compare two FlexRay CSV logs (bounded sample each): unique (frame_key,bus) keys only in A, only in B, or both.",
+        annotations(title = "Compare FlexRay logs", read_only_hint = true)
     )]
     async fn dermo_compare_logs(
         &self,
@@ -1183,14 +1397,233 @@ impl DermoMcp {
 
     #[tool(
         name = "dermo_dbc_diff",
-        description = "Diff two DBCs: messages only in each file; for shared IDs, signal name differences.",
-        annotations(title = "Diff DBC files", read_only_hint = true)
+        description = "Diff two cluster files: frames only in each file; for shared frame keys, signal name differences.",
+        annotations(title = "Diff cluster files", read_only_hint = true)
     )]
     async fn dermo_dbc_diff(
         &self,
         Parameters(args): Parameters<DbcDiffArgs>,
     ) -> Result<String, String> {
-        dbc_diff_json(&args.dbc_path_a, &args.dbc_path_b).map_err(|e| e.to_string())
+        dbc_diff_json(&args.cluster_path_a, &args.cluster_path_b).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "dermo_get_playback_state",
+        description = "Current playhead: time, index, normalized position [0,1], log bounds, playing flag. Requires embedded DERMO MCP.",
+        annotations(title = "Playback state", read_only_hint = true)
+    )]
+    async fn dermo_get_playback_state(&self) -> Result<String, String> {
+        let g = self
+            .app_context
+            .lock()
+            .map_err(|_| "MCP session lock poisoned".to_string())?;
+        serde_json::to_string_pretty(&g.playback_snapshot).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "dermo_seek_playback",
+        description = "Move the timeline playhead. Provide exactly one of: time_iso (RFC3339), normalized (0-1 along log time span), message_index, or delta_seconds (relative to current playhead). Embedded DERMO only.",
+        annotations(title = "Seek playback", read_only_hint = false)
+    )]
+    async fn dermo_seek_playback(
+        &self,
+        Parameters(args): Parameters<SeekPlaybackArgs>,
+    ) -> Result<String, String> {
+        let mut n = 0u8;
+        if args.time_iso.is_some() {
+            n += 1;
+        }
+        if args.normalized.is_some() {
+            n += 1;
+        }
+        if args.message_index.is_some() {
+            n += 1;
+        }
+        if args.delta_seconds.is_some() {
+            n += 1;
+        }
+        if n != 1 {
+            return Err(
+                "Provide exactly one of: time_iso, normalized, message_index, delta_seconds".to_string(),
+            );
+        }
+        if let Some(s) = args.time_iso {
+            let t = DateTime::parse_from_rfc3339(s.trim())
+                .map_err(|e| e.to_string())?
+                .with_timezone(&Utc);
+            self.enqueue_playback_cmd(McpPlaybackCommand::SeekTime(t))?;
+            return Ok(r#"{"ok":true,"mode":"time_iso"}"#.to_string());
+        }
+        if let Some(norm) = args.normalized {
+            let g = self
+                .app_context
+                .lock()
+                .map_err(|_| "MCP session lock poisoned".to_string())?;
+            if g.messages.is_empty() {
+                return Err("No FlexRay log in session".to_string());
+            }
+            let st = g.messages.first().unwrap().timestamp;
+            let et = g.messages.last().unwrap().timestamp;
+            let dur_ms = (et - st).num_milliseconds();
+            let n = norm.clamp(0.0, 1.0);
+            let target = if dur_ms <= 0 {
+                st
+            } else {
+                st + chrono::Duration::milliseconds((dur_ms as f64 * n) as i64)
+            };
+            drop(g);
+            self.enqueue_playback_cmd(McpPlaybackCommand::SeekTime(target))?;
+            return Ok(r#"{"ok":true,"mode":"normalized"}"#.to_string());
+        }
+        if let Some(idx) = args.message_index {
+            self.enqueue_playback_cmd(McpPlaybackCommand::SeekIndex(idx))?;
+            return Ok(r#"{"ok":true,"mode":"message_index"}"#.to_string());
+        }
+        if let Some(delta) = args.delta_seconds {
+            let g = self
+                .app_context
+                .lock()
+                .map_err(|_| "MCP session lock poisoned".to_string())?;
+            if g.messages.is_empty() {
+                return Err("No FlexRay log in session".to_string());
+            }
+            let pos = g.playback_snapshot.position_index;
+            let i = pos.min(g.messages.len().saturating_sub(1));
+            let ct = g.messages[i].timestamp;
+            drop(g);
+            let target = ct + chrono::Duration::milliseconds((delta * 1000.0).round() as i64);
+            self.enqueue_playback_cmd(McpPlaybackCommand::SeekTime(target))?;
+            return Ok(r#"{"ok":true,"mode":"delta_seconds"}"#.to_string());
+        }
+        Err("unreachable".to_string())
+    }
+
+    #[tool(
+        name = "dermo_step_playback",
+        description = "Step the playhead by N CAN frames (default 1). Use forward=false to step backward. Pauses playback. Embedded DERMO only.",
+        annotations(title = "Step playback", read_only_hint = false)
+    )]
+    async fn dermo_step_playback(
+        &self,
+        Parameters(args): Parameters<StepPlaybackArgs>,
+    ) -> Result<String, String> {
+        let c = args.count.unwrap_or(1).max(1).min(100_000);
+        if args.forward {
+            self.enqueue_playback_cmd(McpPlaybackCommand::StepForward(c))?;
+        } else {
+            self.enqueue_playback_cmd(McpPlaybackCommand::StepBack(c))?;
+        }
+        Ok(format!(r#"{{"ok":true,"steps":{c}}}"#))
+    }
+
+    #[tool(
+        name = "dermo_playback_transport",
+        description = "Pause or resume playback (action: \"pause\" or \"play\"). Embedded DERMO only.",
+        annotations(title = "Playback transport", read_only_hint = false)
+    )]
+    async fn dermo_playback_transport(
+        &self,
+        Parameters(args): Parameters<PlaybackTransportArgs>,
+    ) -> Result<String, String> {
+        match args.action.to_lowercase().as_str() {
+            "pause" => self.enqueue_playback_cmd(McpPlaybackCommand::Pause)?,
+            "play" => self.enqueue_playback_cmd(McpPlaybackCommand::Play)?,
+            _ => {
+                return Err("action must be \"pause\" or \"play\"".to_string());
+            }
+        }
+        Ok(r#"{"ok":true}"#.to_string())
+    }
+
+    #[tool(
+        name = "dermo_list_mcp_watch_signals",
+        description = "List signal keys selected for MCP batch sampling (MCP Signals window or dermo_set_mcp_watch_signals).",
+        annotations(title = "List MCP watch signals", read_only_hint = true)
+    )]
+    async fn dermo_list_mcp_watch_signals(&self) -> Result<String, String> {
+        let g = self
+            .app_context
+            .lock()
+            .map_err(|_| "MCP session lock poisoned".to_string())?;
+        let v = g
+            .mcp_watch_signals
+            .lock()
+            .map_err(|_| "watch list lock poisoned".to_string())?
+            .clone();
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "dermo_set_mcp_watch_signals",
+        description = "Replace the MCP watch list (chart keys like RPM@bus0 or plain signal names). Same list as the MCP Signals panel.",
+        annotations(title = "Set MCP watch signals", read_only_hint = false)
+    )]
+    async fn dermo_set_mcp_watch_signals(
+        &self,
+        Parameters(args): Parameters<SetMcpWatchSignalsArgs>,
+    ) -> Result<String, String> {
+        let g = self
+            .app_context
+            .lock()
+            .map_err(|_| "MCP session lock poisoned".to_string())?;
+        let mut w = g
+            .mcp_watch_signals
+            .lock()
+            .map_err(|_| "watch list lock poisoned".to_string())?;
+        *w = args.signals;
+        Ok(r#"{"ok":true}"#.to_string())
+    }
+
+    #[tool(
+        name = "dermo_snapshot_mcp_watch_signals",
+        description = "Decoded values for MCP watch signals at the current playhead (last value at or before playhead). Omit paths to use the embedded session; optional signal_keys overrides the watch list.",
+        annotations(title = "Snapshot MCP watch signals", read_only_hint = true)
+    )]
+    async fn dermo_snapshot_mcp_watch_signals(
+        &self,
+        Parameters(args): Parameters<SnapshotWatchArgs>,
+    ) -> Result<String, String> {
+        let keys: Vec<String> = match &args.signal_keys {
+            Some(k) if !k.is_empty() => k.clone(),
+            _ => {
+                let g = self
+                    .app_context
+                    .lock()
+                    .map_err(|_| "MCP session lock poisoned".to_string())?;
+                let w = g
+                    .mcp_watch_signals
+                    .lock()
+                    .map_err(|_| "watch list lock poisoned".to_string())?;
+                if w.is_empty() {
+                    return Err(
+                        "No MCP watch signals configured — add signals in the MCP Signals window or pass signal_keys."
+                            .to_string(),
+                    );
+                }
+                w.clone()
+            }
+        };
+        let (messages, _, _, _, _, _) = resolve_can_messages(
+            &self.app_context,
+            nonempty_opt(&args.log_path),
+            usize::MAX,
+        )
+        .map_err(|e| e.to_string())?;
+        let (dbc, _) = resolve_dbc_optional(&self.app_context, nonempty_opt(&args.cluster_path))
+            .map_err(|e| e.to_string())?;
+        let g = self
+            .app_context
+            .lock()
+            .map_err(|_| "MCP session lock poisoned".to_string())?;
+        let pos = g.playback_snapshot.position_index;
+        let pt = g
+            .playback_snapshot
+            .current_time_rfc3339
+            .as_ref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        drop(g);
+        snapshot_mcp_watch_json(&messages, pos, &dbc, &keys, pt).map_err(|e| e.to_string())
     }
 }
 
@@ -1203,11 +1636,13 @@ impl ServerHandler for DermoMcp {
                 .build(),
         )
         .with_instructions(
-            "DERMO MCP exposes savestate JSON, DBC files, and CAN logs (CSV, rlog, Cabana). \
-             When using the embedded HTTP server from the DERMO GUI (Plugins → MCP server), tools that take CAN log or DBC paths can omit those arguments to use the log and DBC currently loaded in the app. \
+            "DERMO MCP exposes savestate JSON, cluster files, and FlexRay CSV logs. \
+             When using the embedded HTTP server from the DERMO GUI (Plugins → MCP server), tools that take log_path or cluster_path can omit those arguments to use the session currently loaded in the app. \
+             Legacy tool args can_id, can_ids, dbc_path, and can_log_path are still accepted as aliases. \
              Standalone `dermo_mcp` (stdio) requires explicit paths. \
-             Large layout INI in savestates is truncated. rlog/cabana logs are fully loaded before truncation — avoid huge files for overview tools. \
-             Tools include timeseries, ID histogram, DBC lookup/diff, path validation, frame filter, signal stats, and log comparison.",
+             Playback seek/step/pause/play and live watch snapshots require the embedded server inside DERMO. \
+             Use MCP Signals (View menu) to choose signals, then dermo_snapshot_mcp_watch_signals and dermo_seek_playback to sample over time. \
+             Large layout INI in savestates is truncated.",
         )
         .with_server_info(Implementation::new(
             "dermo-mcp",
@@ -1276,4 +1711,38 @@ pub fn spawn_http_server(
     });
 
     Ok(ct)
+}
+
+#[cfg(test)]
+mod mcp_arg_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_message_args_accept_legacy_can_id() {
+        let json = r#"{"dbc_path":"demo.json","can_id":"0x4"}"#;
+        let args: LookupMessageArgs = serde_json::from_str(json).unwrap();
+        assert_eq!(args.frame_key, "0x4");
+        assert_eq!(args.cluster_path.as_deref(), Some("demo.json"));
+    }
+
+    #[test]
+    fn lookup_message_args_accept_frame_key() {
+        let json = r#"{"cluster_path":"demo.json","frame_key":"4"}"#;
+        let args: LookupMessageArgs = serde_json::from_str(json).unwrap();
+        assert_eq!(args.frame_key, "4");
+    }
+
+    #[test]
+    fn filter_frames_args_accept_legacy_can_ids() {
+        let json = r#"{"can_log_path":"a.csv","can_ids":[1,4]}"#;
+        let args: FilterFramesArgs = serde_json::from_str(json).unwrap();
+        assert_eq!(args.frame_keys, vec![1, 4]);
+        assert_eq!(args.log_path.as_deref(), Some("a.csv"));
+    }
+
+    #[test]
+    fn parse_frame_key_str_hex_and_decimal() {
+        assert_eq!(parse_frame_key_str("0x10").unwrap(), 0x10);
+        assert_eq!(parse_frame_key_str("4").unwrap(), 4);
+    }
 }

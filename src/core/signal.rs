@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+﻿use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
 
 /// A decoded signal value from a CAN message
@@ -8,7 +8,7 @@ pub struct Signal {
     pub name: String,
 
     /// Raw CAN message this came from
-    pub message_id: u32,
+    pub frame_key: u32,
 
     /// Decoded value
     pub value: f64,

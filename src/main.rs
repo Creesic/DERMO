@@ -1,22 +1,22 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "console")]
+﻿#![cfg_attr(target_os = "windows", windows_subsystem = "console")]
 
 #[cfg(target_os = "windows")]
 extern "system" {
     fn FreeConsole() -> i32;
 }
 
-use dermo::core::{CanMessage, DbcFile};
+use dermo::core::{FrMessage, FrPayload, ClusterFile};
 use dermo::decode::SignalDecoder;
 use dermo::playback::{messages_in_time_window, PlaybackEngine};
-use dermo::hardware::CanManagerCollection;
-use dermo::hardware::can_manager::ManagerMessage;
-use dermo::hardware::can_interface::InterfaceType;
+use dermo::hardware::FlexRayManagerCollection;
+use dermo::hardware::flexray_manager::ManagerMessage;
+use dermo::hardware::flexray_interface::InterfaceType;
 use dermo::plugins::{PluginContext, PluginRegistry};
-use dermo::mcp::{McpAppContext, McpAppContextHandle};
+use dermo::mcp::{McpAppContext, McpAppContextHandle, McpPlaybackCommand, McpPlaybackSnapshot};
 use dermo::savestate::Savestate;
-use dermo::ui::{MessageListWindow, FileDialogs, MultiSignalGraph, HardwareManagerWindow, LiveModeAction, LiveMessageWindow, MessageSenderWindow, MessageStatsWindow, PatternAnalyzerWindow, ShortcutManager, ShortcutAction, ExportDialog, AboutDialog, BitVisualizerWindow, SignalInfo, LogWindow, EmbeddedMcpPanel, parse_signal_chart_key};
+use dermo::ui::{MessageListWindow, FileDialogs, MultiSignalGraph, HardwareManagerWindow, LiveModeAction, LiveMessageWindow, MessageSenderWindow, MessageStatsWindow, PatternAnalyzerWindow, ShortcutManager, ShortcutAction, ExportDialog, AboutDialog, BitVisualizerWindow, SignalInfo, LogWindow, EmbeddedMcpPanel, parse_signal_chart_key, render_mcp_signals_window};
 use dermo::ui::statistics::{MessageStatistics, PatternAnalyzer};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration};
 use imgui::{Condition, Context, FontConfig, FontGlyphRanges, FontSource};
 use imgui_winit_support::{HiDpiMode, WinitPlatform};
 use winit::event::{Event, WindowEvent, KeyEvent, ElementState};
@@ -44,9 +44,9 @@ use serde::{Deserialize, Serialize};
 const INFINITY_GLYPH_RANGE: &[u32] = &[0x221E, 0x221E, 0];
 
 struct AppState {
-    messages: Vec<CanMessage>,
+    messages: Vec<FrMessage>,
     /// Optional second recording for chart overlay (same DBC decode; alignment via charts panel).
-    messages_secondary: Vec<CanMessage>,
+    messages_secondary: Vec<FrMessage>,
     playback: PlaybackEngine,
     message_list: MessageListWindow,
     /// Secondary CAN log — History list for picking messages to chart as `~B` series.
@@ -68,15 +68,14 @@ struct AppState {
     bit_visualizer: BitVisualizerWindow,
     // Log window
     log_window: LogWindow,
-    dbc_file: DbcFile,
+    cluster_file: ClusterFile,
     signal_decoder: SignalDecoder,
     file_loaded: bool,
     file_secondary_loaded: bool,
-    dbc_loaded: bool,
+    cluster_loaded: bool,
     show_file_open_pending: bool,
-    show_secondary_can_open_pending: bool,
-    show_cabana_folder_pending: bool,
-    show_dbc_open_pending: bool,
+    show_secondary_log_open_pending: bool,
+    show_cluster_open_pending: bool,
     show_save_savestate_pending: bool,
     show_load_savestate_pending: bool,
     status_message: Option<String>,
@@ -99,18 +98,18 @@ struct AppState {
     // Log window
     show_log: bool,
     // Recently opened files (paths)
-    recent_can_files: Vec<String>,
-    recent_dbc_files: Vec<String>,
+    recent_log_files: Vec<String>,
+    recent_cluster_files: Vec<String>,
     recent_savestates: Vec<String>,
     // Savestate loading: apply when CAN load completes
     pending_savestate: Option<Savestate>,
     // Layout to apply next frame (needs imgui context)
     pending_layout_apply: Option<String>,
     // CAN hardware manager
-    can_collection: CanManagerCollection,
+    flexray_collection: FlexRayManagerCollection,
     // Plugins
     plugin_registry: PluginRegistry,
-    plugin_send_queue: Vec<(u8, CanMessage)>,
+    plugin_send_queue: Vec<(u8, FrMessage)>,
     /// Combined live + playback messages for plugins (built each frame)
     plugin_message_buffer: Vec<ManagerMessage>,
     // Async loading state
@@ -118,13 +117,16 @@ struct AppState {
     loading_progress: f32,
     loading_total: usize,
     loading_receiver: Option<Receiver<LoadingUpdate>>,
-    pending_messages: Option<Arc<Mutex<Vec<CanMessage>>>>,
     /// Receiver for background stats/analyzer results
     analysis_receiver: Option<Receiver<(MessageStatistics, PatternAnalyzer)>>,
     /// Embedded MCP HTTP server (Plugins menu)
     embedded_mcp: EmbeddedMcpPanel,
     /// Shared snapshot for embedded MCP tools (current CAN log + DBC in memory).
     mcp_app_context: McpAppContextHandle,
+    /// Same Arc as inside [`McpAppContext::mcp_watch_signals`] — MCP AI batch list.
+    mcp_watch_signals: Arc<Mutex<Vec<String>>>,
+    mcp_signal_add_buffer: String,
+    show_mcp_signals: bool,
 }
 
 /// Which recording a load operation targets.
@@ -139,7 +141,7 @@ enum LoadingUpdate {
     /// Progress(current_bytes, total_bytes) - for CSV, total_bytes is file size
     Progress(LoadingKind, usize, usize),
     /// Chunk of messages (streaming - UI updates immediately)
-    Chunk(LoadingKind, Vec<CanMessage>),
+    Chunk(LoadingKind, Vec<FrMessage>),
     /// Load complete (path only - messages already sent via Chunk)
     Complete(LoadingKind, String),
     Error(String),
@@ -160,16 +162,18 @@ struct AppSettings {
     show_shortcuts: bool,
     show_bit_visualizer: bool,
     show_log: bool,
+    #[serde(default, alias = "recent_can_files")]
+    recent_log_files: Vec<String>,
     #[serde(default)]
-    recent_can_files: Vec<String>,
-    #[serde(default)]
-    recent_dbc_files: Vec<String>,
+    recent_cluster_files: Vec<String>,
     #[serde(default)]
     recent_savestates: Vec<String>,
     #[serde(default = "default_mcp_embedded_port")]
     mcp_embedded_port: u16,
     #[serde(default)]
     mcp_embedded_http_json: bool,
+    #[serde(default)]
+    show_mcp_signals: bool,
 }
 
 fn default_mcp_embedded_port() -> u16 {
@@ -184,7 +188,7 @@ const MAX_RECENT_FILES: usize = 10;
 
 impl AppSettings {
     fn config_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|p| p.join("can-viz").join("settings.json"))
+        dermo::config_paths::settings_path()
     }
 
     fn load() -> Self {
@@ -224,6 +228,11 @@ impl AppState {
         // Load persisted settings
         let settings = AppSettings::load();
 
+        let mut mcp_inner = McpAppContext::default();
+        mcp_inner.gui_session = true;
+        let mcp_watch_signals = mcp_inner.mcp_watch_signals.clone();
+        let mcp_app_context = Arc::new(Mutex::new(mcp_inner));
+
         Self {
             messages: Vec::new(),
             messages_secondary: Vec::new(),
@@ -246,15 +255,14 @@ impl AppState {
             bit_visualizer: BitVisualizerWindow::new(),
             // Log window
             log_window: LogWindow::new(),
-            dbc_file: DbcFile::new(),
+            cluster_file: ClusterFile::new(),
             signal_decoder: SignalDecoder::new(),
             file_loaded: false,
             file_secondary_loaded: false,
-            dbc_loaded: false,
+            cluster_loaded: false,
             show_file_open_pending: false,
-            show_secondary_can_open_pending: false,
-            show_cabana_folder_pending: false,
-            show_dbc_open_pending: false,
+            show_secondary_log_open_pending: false,
+            show_cluster_open_pending: false,
             show_save_savestate_pending: false,
             show_load_savestate_pending: false,
             status_message: None,
@@ -275,13 +283,13 @@ impl AppState {
             // Log window
             show_log: settings.show_log,
             // Recently opened files
-            recent_can_files: settings.recent_can_files,
-            recent_dbc_files: settings.recent_dbc_files,
+            recent_log_files: settings.recent_log_files,
+            recent_cluster_files: settings.recent_cluster_files,
             recent_savestates: settings.recent_savestates,
             pending_savestate: None,
             pending_layout_apply: None,
             // CAN hardware manager
-            can_collection: CanManagerCollection::new(),
+            flexray_collection: FlexRayManagerCollection::new(),
             // Plugins
             plugin_registry: PluginRegistry::new(),
             plugin_send_queue: Vec::new(),
@@ -291,35 +299,115 @@ impl AppState {
             loading_progress: 0.0,
             loading_total: 0,
             loading_receiver: None,
-            pending_messages: None,
             analysis_receiver: None,
             embedded_mcp: EmbeddedMcpPanel::new(
                 settings.mcp_embedded_port,
                 settings.mcp_embedded_http_json,
             ),
-            mcp_app_context: Arc::new(Mutex::new(McpAppContext::default())),
+            mcp_app_context,
+            mcp_watch_signals,
+            mcp_signal_add_buffer: String::new(),
+            show_mcp_signals: settings.show_mcp_signals,
         }
     }
 
     /// Refresh the snapshot used by the embedded MCP server (current CAN log + DBC).
     fn sync_mcp_app_context(&self) {
         let mut g = self.mcp_app_context.lock().unwrap();
-        g.can_path = if self.file_loaded {
-            self.recent_can_files.first().cloned()
+        g.log_path = if self.file_loaded {
+            self.recent_log_files.first().cloned()
         } else {
             None
         };
         g.messages.clone_from(&self.messages);
-        g.dbc_path = if self.dbc_loaded {
-            self.recent_dbc_files.first().cloned()
+        g.cluster_path = if self.cluster_loaded {
+            self.recent_cluster_files.first().cloned()
         } else {
             None
         };
-        g.dbc = if self.dbc_loaded {
-            Some(self.dbc_file.clone())
+        g.dbc = if self.cluster_loaded {
+            Some(self.cluster_file.clone())
         } else {
             None
         };
+
+        let norm = match (
+            self.playback.start_time(),
+            self.playback.end_time(),
+            self.playback.current_time(),
+        ) {
+            (Some(st), Some(et), Some(ct)) => {
+                let total_ms = (et - st).num_milliseconds() as f64;
+                if total_ms > 0.0 {
+                    Some(((ct - st).num_milliseconds() as f64 / total_ms).clamp(0.0, 1.0))
+                } else {
+                    Some(0.0)
+                }
+            }
+            _ => None,
+        };
+        g.playback_snapshot = McpPlaybackSnapshot {
+            current_time_rfc3339: self.playback.current_time().map(|t| t.to_rfc3339()),
+            position_index: self.playback.position(),
+            total_messages: self.playback.total_messages(),
+            start_time_rfc3339: self.playback.start_time().map(|t| t.to_rfc3339()),
+            end_time_rfc3339: self.playback.end_time().map(|t| t.to_rfc3339()),
+            is_playing: self.playback.is_playing(),
+            normalized_position: norm,
+        };
+    }
+
+    fn drain_mcp_playback_commands(&mut self) {
+        let cmds: Vec<McpPlaybackCommand> = {
+            let g = self.mcp_app_context.lock().unwrap();
+            let mut q = g.playback_commands.lock().unwrap();
+            std::mem::take(&mut *q)
+        };
+        for c in cmds {
+            match c {
+                McpPlaybackCommand::SeekTime(t) => {
+                    self.playback.seek_to_time(Some(t));
+                    self.seek_triggered_ui_update = true;
+                }
+                McpPlaybackCommand::SeekNormalized(n) => {
+                    let n = n.clamp(0.0, 1.0);
+                    if let (Some(st), Some(et)) =
+                        (self.playback.start_time(), self.playback.end_time())
+                    {
+                        let dur_ms = (et - st).num_milliseconds();
+                        let target = if dur_ms <= 0 {
+                            st
+                        } else {
+                            st + chrono::Duration::milliseconds((dur_ms as f64 * n) as i64)
+                        };
+                        self.playback.seek_to_time(Some(target));
+                        self.seek_triggered_ui_update = true;
+                    }
+                }
+                McpPlaybackCommand::SeekIndex(i) => {
+                    self.playback.seek_to_position(i);
+                    self.seek_triggered_ui_update = true;
+                }
+                McpPlaybackCommand::StepForward(n) => {
+                    for _ in 0..n {
+                        self.playback.step_forward();
+                    }
+                    self.seek_triggered_ui_update = true;
+                }
+                McpPlaybackCommand::StepBack(n) => {
+                    for _ in 0..n {
+                        self.playback.step_back();
+                    }
+                    self.seek_triggered_ui_update = true;
+                }
+                McpPlaybackCommand::Pause => {
+                    self.playback.pause();
+                }
+                McpPlaybackCommand::Play => {
+                    self.playback.play();
+                }
+            }
+        }
     }
 
     fn save_settings(&self) {
@@ -335,39 +423,40 @@ impl AppState {
             show_shortcuts: self.show_shortcuts,
             show_bit_visualizer: self.show_bit_visualizer,
             show_log: self.show_log,
-            recent_can_files: self.recent_can_files.clone(),
-            recent_dbc_files: self.recent_dbc_files.clone(),
+            recent_log_files: self.recent_log_files.clone(),
+            recent_cluster_files: self.recent_cluster_files.clone(),
             recent_savestates: self.recent_savestates.clone(),
             mcp_embedded_port: self.embedded_mcp.port as u16,
             mcp_embedded_http_json: self.embedded_mcp.http_json_transport,
+            show_mcp_signals: self.show_mcp_signals,
         };
         settings.save();
     }
 
-    fn add_recent_can_file(&mut self, path: &str) {
+    fn add_recent_log_file(&mut self, path: &str) {
         let path = std::path::Path::new(path)
             .canonicalize()
             .ok()
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_else(|| path.to_string());
-        self.recent_can_files.retain(|p| p != &path);
-        self.recent_can_files.insert(0, path);
-        if self.recent_can_files.len() > MAX_RECENT_FILES {
-            self.recent_can_files.truncate(MAX_RECENT_FILES);
+        self.recent_log_files.retain(|p| p != &path);
+        self.recent_log_files.insert(0, path);
+        if self.recent_log_files.len() > MAX_RECENT_FILES {
+            self.recent_log_files.truncate(MAX_RECENT_FILES);
         }
         self.save_settings();
     }
 
-    fn add_recent_dbc_file(&mut self, path: &str) {
+    fn add_recent_cluster_file(&mut self, path: &str) {
         let path = std::path::Path::new(path)
             .canonicalize()
             .ok()
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_else(|| path.to_string());
-        self.recent_dbc_files.retain(|p| p != &path);
-        self.recent_dbc_files.insert(0, path);
-        if self.recent_dbc_files.len() > MAX_RECENT_FILES {
-            self.recent_dbc_files.truncate(MAX_RECENT_FILES);
+        self.recent_cluster_files.retain(|p| p != &path);
+        self.recent_cluster_files.insert(0, path);
+        if self.recent_cluster_files.len() > MAX_RECENT_FILES {
+            self.recent_cluster_files.truncate(MAX_RECENT_FILES);
         }
         self.save_settings();
     }
@@ -470,49 +559,6 @@ impl AppState {
         });
     }
 
-    fn load_cabana_folder(&mut self, folder_path: &str) {
-        self.messages.clear();
-        self.messages_secondary.clear();
-        self.playback = PlaybackEngine::new(Vec::new());
-        self.message_list.set_messages(Vec::new());
-        self.message_list_secondary.clear();
-        self.file_loaded = false;
-        self.file_secondary_loaded = false;
-        self.sync_mcp_app_context();
-        self.pending_signal_loads.clear();
-        self.charts.clear_data();
-        self.charts.clear_time_range();
-        self.charts.clear_secondary_series();
-        self.charts.set_secondary_log_loaded(false);
-        self.message_stats.clear();
-        self.pattern_analyzer.clear();
-
-        self.loading = true;
-        self.loading_progress = 0.0;
-        self.loading_total = 0;
-        self.status_message = Some(format!("Loading Cabana session {}...", folder_path));
-
-        let folder_path = folder_path.to_string();
-        let (tx, rx) = channel();
-        self.loading_receiver = Some(rx);
-
-        std::thread::spawn(move || {
-            let tx_chunk = tx.clone();
-            let tx_complete = tx.clone();
-            let kind = LoadingKind::Primary;
-
-            match dermo::input::load_cabana_session(&folder_path) {
-                Ok(msgs) => {
-                    let _ = tx_chunk.send(LoadingUpdate::Chunk(kind, msgs));
-                    let _ = tx_complete.send(LoadingUpdate::Complete(kind, folder_path));
-                }
-                Err(e) => {
-                    let _ = tx_complete.send(LoadingUpdate::Error(e.to_string()));
-                }
-            }
-        });
-    }
-
     /// Process loading updates from background thread
     fn process_loading(&mut self) {
         // Take the receiver to avoid borrow issues
@@ -578,7 +624,7 @@ impl AppState {
     }
 
     /// Apply a chunk of messages from streaming load - UI updates immediately
-    fn apply_chunk(&mut self, kind: LoadingKind, msgs: &[CanMessage]) {
+    fn apply_chunk(&mut self, kind: LoadingKind, msgs: &[FrMessage]) {
         match kind {
             LoadingKind::Primary => {
                 let is_first = self.messages.is_empty();
@@ -594,7 +640,7 @@ impl AppState {
                         self.charts.set_data_time_range(first.timestamp, last.timestamp);
                     }
                     self.charts.clear_data();
-                    if self.dbc_loaded {
+                    if self.cluster_loaded {
                         for key in self.charts.charted_signals() {
                             self.pending_signal_loads.insert(key.to_string(), 0);
                         }
@@ -612,7 +658,7 @@ impl AppState {
                     self.file_secondary_loaded = true;
                     self.charts.set_secondary_log_loaded(true);
                     self.charts.clear_secondary_data_only();
-                    if self.dbc_loaded {
+                    if self.cluster_loaded {
                         for key in self.charts.charted_signals() {
                             if key.ends_with("~B") {
                                 self.pending_signal_loads.insert(key.to_string(), 0);
@@ -626,7 +672,7 @@ impl AppState {
 
     /// Finish streaming load (all chunks received)
     fn finish_streaming_load(&mut self, kind: LoadingKind, path: &str) {
-        self.add_recent_can_file(path);
+        self.add_recent_log_file(path);
         match kind {
             LoadingKind::Primary => {
                 let msg_count = self.messages.len();
@@ -674,47 +720,6 @@ impl AppState {
         } else {
             self.analysis_receiver = Some(receiver);
         }
-    }
-
-    /// Finish loading after background thread completes
-    fn finish_loading(&mut self, messages: Vec<CanMessage>, path: &str) {
-        self.add_recent_can_file(path);
-        let msg_count = messages.len();
-        self.messages = messages.clone();
-        self.playback = PlaybackEngine::new(messages.clone());
-        self.message_list.set_messages(messages.clone());
-        self.file_loaded = true;
-        self.initial_data_populated = false;  // Reset for initial population
-
-        // Set data time range for charts timeline
-        if let (Some(first), Some(last)) = (messages.first(), messages.last()) {
-            self.charts.set_data_time_range(first.timestamp, last.timestamp);
-        }
-
-        // Clear chart data but keep selected signals
-        self.charts.clear_data();
-
-        // Defer chart population to incremental loading (like "Add to chart") - prevents UI freeze
-        if self.dbc_loaded {
-            for key in self.charts.charted_signals() {
-                self.pending_signal_loads.insert(key.to_string(), 0);
-            }
-        }
-
-        // Defer stats/analyzer to background thread - prevents main thread freeze
-        let messages_for_analysis = messages.clone();
-        let (tx, rx) = channel();
-        self.analysis_receiver = Some(rx);
-        std::thread::spawn(move || {
-            let mut stats = MessageStatistics::new();
-            stats.analyze(&messages_for_analysis);
-            let mut analyzer = PatternAnalyzer::new();
-            analyzer.analyze(&messages_for_analysis);
-            let _ = tx.send((stats, analyzer));
-        });
-
-        self.status_message = Some(format!("Loaded {} messages", msg_count));
-        info!("Loaded {} messages", msg_count);
     }
 
     /// Unload the currently loaded file
@@ -786,7 +791,7 @@ impl AppState {
         let Some((_signal_name, _bus, from_secondary)) = parse_signal_chart_key(signal_key) else {
             return;
         };
-        if !self.dbc_loaded {
+        if !self.cluster_loaded {
             return;
         }
         if from_secondary {
@@ -810,7 +815,7 @@ impl AppState {
             let Some((signal_name, bus, from_secondary)) = parse_signal_chart_key(signal_key) else {
                 continue;
             };
-            let msgs: &[CanMessage] = if from_secondary {
+            let msgs: &[FrMessage] = if from_secondary {
                 &self.messages_secondary
             } else {
                 &self.messages
@@ -848,14 +853,14 @@ impl AppState {
     }
 
     fn load_dbc(&mut self, path: &str) {
-        match DbcFile::load(path) {
+        match ClusterFile::load(path) {
             Ok(dbc) => {
-                self.add_recent_dbc_file(path);
+                self.add_recent_cluster_file(path);
                 self.signal_decoder.set_dbc(dbc.clone());
-                self.dbc_file = dbc.clone();
+                self.cluster_file = dbc.clone();
                 self.message_list.set_dbc(dbc.clone());
                 self.message_list_secondary.set_dbc(dbc.clone());
-                self.dbc_loaded = true;
+                self.cluster_loaded = true;
 
                 // Populate available signals for charts
                 let mut signals = Vec::new();
@@ -877,13 +882,13 @@ impl AppState {
                     self.populate_chart_data();
                 }
 
-                self.status_message = Some(format!("Loaded DBC: {} messages defined", self.dbc_file.messages.len()));
-                info!("Loaded DBC with {} messages", self.dbc_file.messages.len());
+                self.status_message = Some(format!("Loaded cluster: {} frames defined", self.cluster_file.messages.len()));
+                info!("Loaded cluster with {} frames", self.cluster_file.messages.len());
                 self.sync_mcp_app_context();
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to load DBC: {}", e));
-                error!("Failed to load DBC: {}", e);
+                self.status_message = Some(format!("Failed to load cluster: {}", e));
+                error!("Failed to load cluster: {}", e);
             }
         }
     }
@@ -891,32 +896,25 @@ impl AppState {
     fn process_file_dialogs(&mut self) {
         // Handle file open dialog
         if self.show_file_open_pending {
-            if let Some(path) = FileDialogs::open_can_file() {
+            if let Some(path) = FileDialogs::open_log_file() {
                 self.load_file(path.to_str().unwrap_or(""));
             }
             self.show_file_open_pending = false;
         }
 
-        if self.show_secondary_can_open_pending {
-            if let Some(path) = FileDialogs::open_can_file() {
+        if self.show_secondary_log_open_pending {
+            if let Some(path) = FileDialogs::open_log_file() {
                 self.load_secondary_file(path.to_str().unwrap_or(""));
             }
-            self.show_secondary_can_open_pending = false;
+            self.show_secondary_log_open_pending = false;
         }
 
-        if self.show_cabana_folder_pending {
-            if let Some(path) = FileDialogs::open_cabana_session_folder() {
-                self.load_cabana_folder(path.to_str().unwrap_or(""));
-            }
-            self.show_cabana_folder_pending = false;
-        }
-
-        // Handle DBC open dialog
-        if self.show_dbc_open_pending {
-            if let Some(path) = FileDialogs::open_dbc_file() {
+        // Handle cluster open dialog
+        if self.show_cluster_open_pending {
+            if let Some(path) = FileDialogs::open_cluster_file() {
                 self.load_dbc(path.to_str().unwrap_or(""));
             }
-            self.show_dbc_open_pending = false;
+            self.show_cluster_open_pending = false;
         }
 
         // Handle load savestate dialog
@@ -937,13 +935,13 @@ impl AppState {
             let mut layout_ini = String::new();
             imgui.save_ini_settings(&mut layout_ini);
 
-            let can_path = if self.file_loaded {
-                self.recent_can_files.first().cloned()
+            let log_path = if self.file_loaded {
+                self.recent_log_files.first().cloned()
             } else {
                 None
             };
-            let dbc_path = if self.dbc_loaded {
-                self.recent_dbc_files.first().cloned()
+            let dbc_path = if self.cluster_loaded {
+                self.recent_cluster_files.first().cloned()
             } else {
                 None
             };
@@ -963,9 +961,14 @@ impl AppState {
             });
 
             let savestate = Savestate {
-                can_file_path: can_path,
-                dbc_file_path: dbc_path,
+                log_file_path: log_path,
+                cluster_file_path: dbc_path,
                 chart_signals: self.charts.get_charted_signals(),
+                mcp_watch_signals: self
+                    .mcp_watch_signals
+                    .lock()
+                    .map(|w| w.clone())
+                    .unwrap_or_default(),
                 bit_visualizer_quadrants: self.bit_visualizer.get_quadrant_selections(),
                 playback_position: playback_pos,
                 show_messages: self.show_messages,
@@ -1026,16 +1029,16 @@ impl AppState {
         self.add_recent_savestate(path);
 
         // Load DBC first (needed for chart signals)
-        if let Some(ref dbc_path) = savestate.dbc_file_path {
+        if let Some(ref dbc_path) = savestate.cluster_file_path {
             if std::path::Path::new(dbc_path).exists() {
                 self.load_dbc(dbc_path);
             }
         }
 
         // Load CAN file if present (async)
-        if let Some(ref can_path) = savestate.can_file_path {
-            if std::path::Path::new(can_path).exists() {
-                let path = can_path.clone();
+        if let Some(ref log_path) = savestate.log_file_path {
+            if std::path::Path::new(log_path).exists() {
+                let path = log_path.clone();
                 self.pending_savestate = Some(savestate);
                 self.load_file(&path);
                 return;
@@ -1059,11 +1062,15 @@ impl AppState {
         self.show_log = savestate.show_log;
 
         // Chart signals (requires DBC to be loaded)
-        if self.dbc_loaded {
+        if self.cluster_loaded {
             self.charts.restore_signals(&savestate.chart_signals);
             if self.file_loaded {
                 self.populate_chart_data();
             }
+        }
+
+        if let Ok(mut w) = self.mcp_watch_signals.lock() {
+            *w = savestate.mcp_watch_signals.clone();
         }
 
         // Bit visualizer quadrants
@@ -1163,6 +1170,7 @@ impl AppState {
 }
 
 fn main() {
+    dermo::config_paths::migrate_config_from_legacy();
     // Initialize logging: console (stderr), file, and in-app buffer
     dermo::logging::init();
 
@@ -1286,10 +1294,8 @@ fn main() {
     imgui.set_log_filename(None::<std::path::PathBuf>);
 
     // Re-enable ini file for saving window positions
-    let ini_path = dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("can-viz")
-        .join("layout.ini");
+    let ini_path = dermo::config_paths::layout_path()
+        .unwrap_or_else(|| std::path::PathBuf::from(".").join("layout.ini"));
 
     if let Some(parent) = ini_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1479,6 +1485,8 @@ fn main() {
                 // Process background analysis results
                 state.process_analysis_results();
 
+                state.drain_mcp_playback_commands();
+
                 // Update playback
                 state.playback.update(std::time::Duration::from_millis(16));
 
@@ -1590,33 +1598,30 @@ fn main() {
                 // Menu bar
                 ui.main_menu_bar(|| {
                     ui.menu("File", || {
-                        if ui.menu_item("Open CAN Log...") {
+                        if ui.menu_item("Open FlexRay Log...") {
                             state.show_file_open_pending = true;
                         }
-                        if ui.menu_item("Open Secondary CAN Log...") {
-                            state.show_secondary_can_open_pending = true;
+                        if ui.menu_item("Open Secondary Log...") {
+                            state.show_secondary_log_open_pending = true;
                         }
                         if state.file_secondary_loaded {
-                            if ui.menu_item("Unload Secondary CAN Log") {
+                            if ui.menu_item("Unload Secondary Log") {
                                 state.unload_secondary_file();
                             }
                         }
-                        if ui.menu_item("Open Cabana Session...") {
-                            state.show_cabana_folder_pending = true;
+                        if ui.menu_item("Load Cluster...") {
+                            state.show_cluster_open_pending = true;
                         }
-                        if ui.menu_item("Load DBC...") {
-                            state.show_dbc_open_pending = true;
-                        }
-                        if ui.menu_item("Save DBC...") {
-                            if let Some(path) = FileDialogs::save_dbc_file() {
+                        if ui.menu_item("Save Cluster...") {
+                            if let Some(path) = FileDialogs::save_cluster_file() {
                                 if let Some(path_str) = path.to_str() {
-                                    match state.dbc_file.save(&path) {
+                                    match state.cluster_file.save(&path) {
                                         Ok(()) => {
-                                            state.add_recent_dbc_file(path_str);
-                                            state.status_message = Some(format!("Saved DBC to {}", path_str));
+                                            state.add_recent_cluster_file(path_str);
+                                            state.status_message = Some(format!("Saved cluster to {}", path_str));
                                         }
                                         Err(e) => {
-                                            state.status_message = Some(format!("Failed to save DBC: {}", e));
+                                            state.status_message = Some(format!("Failed to save cluster: {}", e));
                                         }
                                     }
                                 }
@@ -1627,11 +1632,11 @@ fn main() {
                         }
                         ui.separator();
                         if let Some(_menu) = ui.begin_menu("Recently opened") {
-                            let has_recent = !state.recent_can_files.is_empty() || !state.recent_dbc_files.is_empty();
+                            let has_recent = !state.recent_log_files.is_empty() || !state.recent_cluster_files.is_empty();
                             if !has_recent {
                                 ui.text_disabled("No recent files");
                             } else {
-                                for path in state.recent_can_files.clone() {
+                                for path in state.recent_log_files.clone() {
                                     let display = std::path::Path::new(&path)
                                         .file_name()
                                         .and_then(|n| n.to_str())
@@ -1640,20 +1645,16 @@ fn main() {
                                     let label = format!("{}##can_{}", display, path);
                                     if std::path::Path::new(&path).exists() {
                                         if ui.menu_item(&label) {
-                                            if std::path::Path::new(&path).is_dir() {
-                                                state.load_cabana_folder(&path);
-                                            } else {
-                                                state.load_file(&path);
-                                            }
+                                            state.load_file(&path);
                                         }
                                     } else {
                                         ui.text_disabled(&format!("{} (missing)", display));
                                     }
                                 }
-                                if !state.recent_can_files.is_empty() && !state.recent_dbc_files.is_empty() {
+                                if !state.recent_log_files.is_empty() && !state.recent_cluster_files.is_empty() {
                                     ui.separator();
                                 }
-                                for path in state.recent_dbc_files.clone() {
+                                for path in state.recent_cluster_files.clone() {
                                     let display = std::path::Path::new(&path)
                                         .file_name()
                                         .and_then(|n| n.to_str())
@@ -1805,6 +1806,17 @@ fn main() {
                             state.show_log = !state.show_log;
                         }
                         drop(_tok);
+
+                        let _tok = if state.show_mcp_signals {
+                            Some(ui.push_style_color(imgui::StyleColor::Text, [0.0, 1.0, 0.0, 1.0]))
+                        } else {
+                            None
+                        };
+                        if ui.menu_item("MCP Signals") {
+                            state.show_mcp_signals = !state.show_mcp_signals;
+                            state.save_settings();
+                        }
+                        drop(_tok);
                     });
 
                     ui.menu("Plugins", || {
@@ -1860,13 +1872,13 @@ fn main() {
                             ui.text(msg);
                         } else if state.file_loaded {
                             ui.text(format!(
-                                "Messages: {} | DBC: {} | Position: {}",
+                                "Messages: {} | Cluster: {} | Position: {}",
                                 state.messages.len(),
-                                if state.dbc_loaded { "Loaded" } else { "None" },
+                                if state.cluster_loaded { "Loaded" } else { "None" },
                                 state.playback.position()
                             ));
                         } else {
-                            ui.text("Open a CAN log file to begin (File > Open CAN Log...)");
+                            ui.text("Open a FlexRay log (CSV) to begin (File > Open FlexRay Log...)");
                         }
                     });
 
@@ -1918,8 +1930,8 @@ fn main() {
                                 state.playback.chart_loop_enabled(),
                                 state.playback.chart_loop_start(),
                                 state.playback.chart_loop_end(),
-                                if state.dbc_loaded {
-                                    Some(&state.dbc_file)
+                                if state.cluster_loaded {
+                                    Some(&state.cluster_file)
                                 } else {
                                     None
                                 },
@@ -1970,7 +1982,7 @@ fn main() {
                     let action = state.hardware_manager.render(&ui, &mut state.show_hardware_manager);
                     match action {
                         LiveModeAction::Connect { interface, config } => {
-                            info!("[DERMO] Connect button clicked! Interface: {}, Bitrate: {}, Listen only: {}", interface, config.bitrate, config.listen_only);
+                            info!("[DERMO] Connect: {} @ {} baud", interface, config.baud_rate);
 
                             // Determine interface type
                             let interface_type = if interface.starts_with("mock://") {
@@ -1981,15 +1993,10 @@ fn main() {
                                 InterfaceType::Serial
                             };
 
-                            // Connect to the CAN interface
-                            info!("[DERMO] Calling can_collection.connect()...");
-                            let result = rt.block_on(state.can_collection.connect(
+                            info!("[DERMO] Calling flexray_collection.connect()...");
+                            let result = rt.block_on(state.flexray_collection.connect(
                                 &interface,
-                                dermo::hardware::can_interface::CanConfig {
-                                    bitrate: config.bitrate,
-                                    fd_mode: false,
-                                    listen_only: config.listen_only,
-                                },
+                                config.to_flexray_config(),
                                 interface_type,
                             ));
 
@@ -2001,7 +2008,7 @@ fn main() {
                                     state.hardware_manager.state_mut().add_connected_interface(
                                         bus_id,
                                         interface.clone(),
-                                        dermo::hardware::can_manager::ConnectionStatus::Connecting,
+                                        dermo::hardware::flexray_manager::ConnectionStatus::Connecting,
                                     );
                                 }
                                 Err(e) => {
@@ -2012,13 +2019,13 @@ fn main() {
                         }
                         LiveModeAction::Disconnect => {
                             info!("Disconnect from all interfaces");
-                            rt.block_on(state.can_collection.disconnect_all());
+                            rt.block_on(state.flexray_collection.disconnect_all());
                             state.hardware_manager.state_mut().clear_connected_interfaces();
-                            state.status_message = Some("Disconnected from all CAN interfaces".to_string());
+                            state.status_message = Some("Disconnected from FlexTera board".to_string());
                         }
                         LiveModeAction::DisconnectBus { bus_id } => {
                             info!("Disconnect Bus {}", bus_id);
-                            match rt.block_on(state.can_collection.disconnect(bus_id)) {
+                            match rt.block_on(state.flexray_collection.disconnect(bus_id)) {
                                 Ok(()) => {
                                     state.hardware_manager.state_mut().remove_connected_interface(bus_id);
                                     state.status_message = Some(format!("Disconnected Bus {}", bus_id));
@@ -2030,15 +2037,9 @@ fn main() {
                         }
                         LiveModeAction::DisconnectAll => {
                             info!("Disconnect all interfaces");
-                            rt.block_on(state.can_collection.disconnect_all());
+                            rt.block_on(state.flexray_collection.disconnect_all());
                             state.hardware_manager.state_mut().clear_connected_interfaces();
                             state.status_message = Some("Disconnected all interfaces".to_string());
-                        }
-                        LiveModeAction::SendMessage { id, data } => {
-                            info!("Send message: 0x{:03X} {:?}", id, data);
-                            let msg = CanMessage::new(0, id, data.into());
-                            // Send to bus 0 by default (could add UI to select bus)
-                            let _ = rt.block_on(state.can_collection.send_to_bus(0, msg));
                         }
                         LiveModeAction::StartRecording => {
                             info!("[DERMO] Recording started");
@@ -2050,14 +2051,16 @@ fn main() {
                             info!("[DERMO] Recording stopped - {} messages captured", msg_count);
 
                             if !live_state.live_messages.is_empty() {
-                                // Convert live messages to CanMessage format and load into main state
-                                let recorded_messages: Vec<CanMessage> = live_state.live_messages
+                                // Convert live messages to FrMessage format and load into main state
+                                let recorded_messages: Vec<FrMessage> = live_state.live_messages
                                     .iter()
-                                    .map(|lm| CanMessage {
-                                        timestamp: lm.timestamp,
-                                        bus: lm.bus,
-                                        id: lm.id,
-                                        data: lm.data.clone().into(),
+                                    .map(|lm| {
+                                        FrMessage::from_log_row(
+                                            lm.timestamp,
+                                            lm.bus,
+                                            lm.id,
+                                            FrPayload::from_slice(&lm.data),
+                                        )
                                     })
                                     .collect();
 
@@ -2074,7 +2077,7 @@ fn main() {
                                 }
 
                                 // Pre-populate charts if DBC is loaded
-                                if state.dbc_loaded {
+                                if state.cluster_loaded {
                                     state.populate_chart_data();
                                 }
 
@@ -2132,15 +2135,15 @@ fn main() {
                 // can update from Connecting to Connected. Also used by live state and plugins.
                 let has_interfaces = !state.hardware_manager.state().connected_interfaces.is_empty();
                 let live_messages = if state.show_live_messages || state.hardware_manager.state().is_active || has_interfaces {
-                    rt.block_on(state.can_collection.get_messages())
+                    rt.block_on(state.flexray_collection.get_messages())
                 } else {
                     Vec::new()
                 };
 
                 // Update live messages from CAN manager
                 if state.show_live_messages || state.hardware_manager.state().is_active || has_interfaces {
-                    // Sync interface stats from CanManagerCollection
-                    let stats = rt.block_on(state.can_collection.get_stats());
+                    // Sync interface stats from FlexRayManagerCollection
+                    let stats = rt.block_on(state.flexray_collection.get_stats());
                     state.hardware_manager.state_mut().sync_interface_stats(&stats);
 
                     let live_state = state.hardware_manager.state_mut();
@@ -2179,8 +2182,17 @@ fn main() {
                 if state.show_message_sender {
                     let is_connected = state.hardware_manager.state().is_active;
                     if let Some((id, data)) = state.message_sender.render(&ui, is_connected, &mut state.show_message_sender) {
-                        info!("Send CAN message: 0x{:03X} {:?}", id, data);
-                        // TODO: Actually send the message through the interface
+                        let payload = FrPayload::from_slice(&data);
+                        let msg = FrMessage::from_csv_row(chrono::Utc::now(), 0, id, None, None, payload);
+                        info!(
+                            "[MessageSender] Sending FlexRay frame_key 0x{:08X} (bus {}, slot {}) to bus {}: {:02X?}",
+                            msg.id, msg.bus, msg.slot_id, msg.bus, data
+                        );
+                        if let Err(e) = rt.block_on(state.flexray_collection.send_to_bus(msg.bus, msg.clone())) {
+                            error!("[MessageSender] Failed to send: {}", e);
+                        } else {
+                            state.message_list.add_sent_message(&msg);
+                        }
                     }
                 }
 
@@ -2188,13 +2200,13 @@ fn main() {
                 let connected_buses: Vec<u8> = state.hardware_manager.state()
                     .connected_interfaces
                     .iter()
-                    .filter(|i| matches!(i.status, dermo::hardware::can_manager::ConnectionStatus::Connected))
+                    .filter(|i| matches!(i.status, dermo::hardware::flexray_manager::ConnectionStatus::Connected))
                     .map(|i| i.bus_id)
                     .collect();
                 let connected_interfaces: Vec<(u8, String)> = state.hardware_manager.state()
                     .connected_interfaces
                     .iter()
-                    .filter(|i| matches!(i.status, dermo::hardware::can_manager::ConnectionStatus::Connected))
+                    .filter(|i| matches!(i.status, dermo::hardware::flexray_manager::ConnectionStatus::Connected))
                     .map(|i| (i.bus_id, i.interface_name.clone()))
                     .collect();
                 let is_connected = state.hardware_manager.state().is_active;
@@ -2228,12 +2240,12 @@ fn main() {
                     let start = live_state.live_messages.len().saturating_sub(discovery_count);
                     for lm in &live_state.live_messages[start..] {
                         state.plugin_message_buffer.push(ManagerMessage {
-                            message: dermo::core::CanMessage {
-                                timestamp: lm.timestamp,
-                                bus: lm.bus,
-                                id: lm.id,
-                                data: lm.data.clone().into(),
-                            },
+                            message: FrMessage::from_log_row(
+                                lm.timestamp,
+                                lm.bus,
+                                lm.id,
+                                FrPayload::from_slice(&lm.data),
+                            ),
                             timestamp: lm.timestamp,
                         });
                     }
@@ -2269,7 +2281,7 @@ fn main() {
                             msg.data
                         );
                     }
-                    if let Err(e) = rt.block_on(state.can_collection.send_to_bus(bus_id, msg.clone())) {
+                    if let Err(e) = rt.block_on(state.flexray_collection.send_to_bus(bus_id, msg.clone())) {
                         error!("[Plugins] Failed to send: {}", e);
                     } else {
                         // Show sent messages in message list (TX, different color)
@@ -2319,7 +2331,7 @@ fn main() {
                     let charted: Vec<String> = state.charts.get_charted_signals();
                     state.bit_visualizer.set_charted_signals(charted);
 
-                    state.bit_visualizer.render(&ui, &mut state.dbc_file, &mut state.show_bit_visualizer);
+                    state.bit_visualizer.render(&ui, &mut state.cluster_file, &mut state.show_bit_visualizer);
 
                     // Check for chart toggle requests
                     if let Some(signal_name) = state.bit_visualizer.take_chart_toggle_request() {
@@ -2334,12 +2346,23 @@ fn main() {
                     }
 
                     // Sync DBC changes to other components
-                    state.signal_decoder.set_dbc(state.dbc_file.clone());
+                    state.signal_decoder.set_dbc(state.cluster_file.clone());
                 }
 
                 // Log window
                 if state.show_log {
                     state.log_window.render(&ui, &mut state.show_log);
+                }
+
+                if state.show_mcp_signals {
+                    let charted = state.charts.get_charted_signals();
+                    render_mcp_signals_window(
+                        &ui,
+                        &mut state.show_mcp_signals,
+                        &state.mcp_watch_signals,
+                        &charted,
+                        &mut state.mcp_signal_add_buffer,
+                    );
                 }
 
                 // Keyboard Shortcuts help window

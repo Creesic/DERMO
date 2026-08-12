@@ -1,5 +1,6 @@
-//! DERMO library: CAN log ingestion, DBC parsing, and decode — shared by the GUI and `dermo-mcp`.
+//! DERMO FlexRay: FlexTera board live capture, cluster decode, and playback.
 
+pub mod config_paths;
 pub mod core;
 pub mod decode;
 pub mod hardware;

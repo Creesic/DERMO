@@ -1,5 +1,5 @@
-use imgui::{Condition, StyleColor, Ui};
-use crate::core::dbc::{DbcFile, DbcMessage, DbcSignal, ByteOrder, ValueType, ValueDescription};
+﻿use imgui::{Condition, StyleColor, Ui};
+use crate::core::cluster::{ClusterFile, ClusterFrame, ClusterSignal, ByteOrder, ValueType, ValueDescription};
 use crate::decode::decoder::extract_bits;
 use std::cell::RefCell;
 
@@ -18,19 +18,23 @@ const SIGNAL_COLORS: [[f32; 4]; 10] = [
 ];
 
 /// Callback type for when a signal is created
-pub type SignalCreatedCallback = Box<dyn FnMut(u32, DbcSignal)>;
+pub type SignalCreatedCallback = Box<dyn FnMut(u32, ClusterSignal)>;
 
 /// Callback type for toggling a signal on the chart
 pub type ToggleChartCallback = Box<dyn FnMut(&str)>;
 
+const MAX_PAYLOAD_BYTES: usize = 254;
+const DEFAULT_PAYLOAD_BYTES: usize = 16;
+
 /// State for a single quadrant in the 4-panel bit visualizer
 #[derive(Clone)]
 struct QuadrantState {
-    selected_message_id: Option<u32>,
+    selected_frame_key: Option<u32>,
     selected_bus: Option<u8>,
-    current_data: [u8; 8],
-    bit_flip_counts: [u32; 64],
-    last_data: [u8; 8],
+    display_bytes: usize,
+    current_data: Vec<u8>,
+    bit_flip_counts: Vec<u32>,
+    last_data: Vec<u8>,
     max_flip_count: u32,
     selection_start: Option<usize>,
     selection_end: Option<usize>,
@@ -40,11 +44,12 @@ struct QuadrantState {
 impl QuadrantState {
     fn new() -> Self {
         Self {
-            selected_message_id: None,
+            selected_frame_key: None,
             selected_bus: None,
-            current_data: [0; 8],
-            bit_flip_counts: [0; 64],
-            last_data: [0; 8],
+            display_bytes: DEFAULT_PAYLOAD_BYTES,
+            current_data: vec![0; DEFAULT_PAYLOAD_BYTES],
+            bit_flip_counts: vec![0; DEFAULT_PAYLOAD_BYTES * 8],
+            last_data: vec![0; DEFAULT_PAYLOAD_BYTES],
             max_flip_count: 0,
             selection_start: None,
             selection_end: None,
@@ -52,54 +57,71 @@ impl QuadrantState {
         }
     }
 
+    fn ensure_capacity(&mut self, byte_len: usize) {
+        let byte_len = byte_len.clamp(1, MAX_PAYLOAD_BYTES);
+        if self.display_bytes != byte_len {
+            self.display_bytes = byte_len;
+            self.current_data.resize(byte_len, 0);
+            self.last_data.resize(byte_len, 0);
+            self.bit_flip_counts.resize(byte_len * 8, 0);
+        }
+    }
+
     fn update_message(&mut self, id: u32, bus: u8, data: &[u8]) {
-        let is_different = match (self.selected_message_id, self.selected_bus) {
+        let byte_len = data.len().max(DEFAULT_PAYLOAD_BYTES).min(MAX_PAYLOAD_BYTES);
+        self.ensure_capacity(byte_len);
+
+        let is_different = match (self.selected_frame_key, self.selected_bus) {
             (Some(current_id), Some(current_bus)) => id != current_id || bus != current_bus,
             _ => true,
         };
         if is_different {
-            self.selected_message_id = Some(id);
+            self.selected_frame_key = Some(id);
             self.selected_bus = Some(bus);
-            let old_data = self.last_data;
-            let mut padded_new: [u8; 8] = [0; 8];
+            let old_data = self.last_data.clone();
+            let mut padded_new = vec![0u8; self.display_bytes];
             for (i, &byte) in data.iter().enumerate() {
-                if i < 8 {
+                if i < padded_new.len() {
                     padded_new[i] = byte;
                 }
             }
             self.update_activity(&old_data, &padded_new);
         }
-        self.last_data = self.current_data;
-        self.current_data = [0; 8];
+        self.last_data.clone_from(&self.current_data);
+        self.current_data.fill(0);
         for (i, &byte) in data.iter().enumerate() {
-            if i < 8 {
+            if i < self.current_data.len() {
                 self.current_data[i] = byte;
             }
         }
     }
 
-    fn update_activity(&mut self, old_data: &[u8; 8], new_data: &[u8; 8]) {
-        for byte_idx in 0..8 {
+    fn update_activity(&mut self, old_data: &[u8], new_data: &[u8]) {
+        let len = old_data.len().min(new_data.len());
+        for byte_idx in 0..len {
             let changed = old_data[byte_idx] ^ new_data[byte_idx];
             for bit_idx in 0..8 {
                 if (changed >> bit_idx) & 1 == 1 {
                     let abs_bit = byte_idx * 8 + (7 - bit_idx);
-                    self.bit_flip_counts[abs_bit] += 1;
-                    self.max_flip_count = self.max_flip_count.max(self.bit_flip_counts[abs_bit]);
+                    if abs_bit < self.bit_flip_counts.len() {
+                        self.bit_flip_counts[abs_bit] += 1;
+                        self.max_flip_count =
+                            self.max_flip_count.max(self.bit_flip_counts[abs_bit]);
+                    }
                 }
             }
         }
     }
 
     fn reset_activity(&mut self) {
-        self.bit_flip_counts = [0; 64];
+        self.bit_flip_counts.fill(0);
         self.max_flip_count = 0;
     }
 
     fn clear(&mut self) {
-        self.selected_message_id = None;
+        self.selected_frame_key = None;
         self.selected_bus = None;
-        self.current_data = [0; 8];
+        self.current_data.fill(0);
         self.selection_start = None;
         self.selection_end = None;
         self.is_dragging = false;
@@ -107,12 +129,12 @@ impl QuadrantState {
 
     /// Set selection for savestate restore (data will be populated when messages arrive)
     fn set_selection(&mut self, id: u32, bus: u8) {
-        self.selected_message_id = Some(id);
+        self.selected_frame_key = Some(id);
         self.selected_bus = Some(bus);
     }
 }
 
-/// Window for visualizing CAN message bytes and bits in a grid format (4 quadrants)
+/// Window for visualizing FlexRay frame bytes and bits in a grid format (4 quadrants)
 pub struct BitVisualizerWindow {
     quadrants: [QuadrantState; 4],
     /// Per-quadrant: message was chosen from **Messages (B)** — do not drive from primary playback.
@@ -138,8 +160,8 @@ pub struct BitVisualizerWindow {
     edit_quadrant: Option<usize>,
     editing_signal_name: String,
     editing_signal_idx: Option<usize>,
-    edit_start_bit: u8,
-    edit_bit_length: u8,
+    edit_start_bit: u16,
+    edit_bit_length: u16,
     edit_is_signed: bool,
     edit_is_little_endian: bool,
     edit_factor: String,
@@ -218,7 +240,7 @@ impl BitVisualizerWindow {
 
     pub fn set_on_signal_created<F>(&self, callback: F)
     where
-        F: FnMut(u32, DbcSignal) + 'static,
+        F: FnMut(u32, ClusterSignal) + 'static,
     {
         *self.on_signal_created.borrow_mut() = Some(Box::new(callback));
     }
@@ -253,10 +275,10 @@ impl BitVisualizerWindow {
         *self.chart_toggle_request.borrow_mut() = Some(key);
     }
 
-    /// Get the currently selected (message_id, bus) from the focused quadrant
+    /// Get the currently selected (frame_key, bus) from the focused quadrant
     pub fn get_selected(&self) -> Option<(u32, u8)> {
         let q = &self.quadrants[self.focused_quadrant];
-        match (q.selected_message_id, q.selected_bus) {
+        match (q.selected_frame_key, q.selected_bus) {
             (Some(id), Some(bus)) => Some((id, bus)),
             _ => None,
         }
@@ -276,7 +298,7 @@ impl BitVisualizerWindow {
             if self.quadrant_from_secondary[idx] {
                 continue;
             }
-            if q.selected_message_id == Some(id) && q.selected_bus == Some(bus) {
+            if q.selected_frame_key == Some(id) && q.selected_bus == Some(bus) {
                 q.update_message(id, bus, data);
             }
         }
@@ -289,7 +311,7 @@ impl BitVisualizerWindow {
         secondary: &super::windows::MessageListWindow,
     ) {
         for (idx, q) in self.quadrants.iter_mut().enumerate() {
-            let (id, bus) = match (q.selected_message_id, q.selected_bus) {
+            let (id, bus) = match (q.selected_frame_key, q.selected_bus) {
                 (Some(id), Some(bus)) => (id, bus),
                 _ => continue,
             };
@@ -309,7 +331,7 @@ impl BitVisualizerWindow {
         self.quadrants
             .iter()
             .filter_map(|q| {
-                match (q.selected_message_id, q.selected_bus) {
+                match (q.selected_frame_key, q.selected_bus) {
                     (Some(id), Some(bus)) => Some((id, bus)),
                     _ => None,
                 }
@@ -321,7 +343,7 @@ impl BitVisualizerWindow {
     pub fn get_quadrant_selections(&self) -> Vec<(u32, u8)> {
         self.quadrants
             .iter()
-            .filter_map(|q| match (q.selected_message_id, q.selected_bus) {
+            .filter_map(|q| match (q.selected_frame_key, q.selected_bus) {
                 (Some(id), Some(bus)) => Some((id, bus)),
                 _ => None,
             })
@@ -335,7 +357,7 @@ impl BitVisualizerWindow {
         }
     }
 
-    pub fn render(&mut self, ui: &Ui, dbc: &mut DbcFile, is_open: &mut bool) {
+    pub fn render(&mut self, ui: &Ui, dbc: &mut ClusterFile, is_open: &mut bool) {
         ui.window("Bit Visualizer")
             .size([900.0, 700.0], Condition::FirstUseEver)
             .position([100.0, 100.0], Condition::FirstUseEver)
@@ -353,7 +375,7 @@ impl BitVisualizerWindow {
         }
     }
 
-    fn render_content(&mut self, ui: &Ui, dbc: &mut DbcFile) {
+    fn render_content(&mut self, ui: &Ui, dbc: &mut ClusterFile) {
         ui.checkbox("Show Signal Colors", &mut self.show_signals);
         ui.same_line();
         ui.text_colored([0.6, 0.6, 0.6, 1.0], "Click a quadrant to focus it, then pick a row in Messages or Messages (B)");
@@ -382,12 +404,12 @@ impl BitVisualizerWindow {
         }
     }
 
-    fn render_quadrant(&mut self, ui: &Ui, dbc: &mut DbcFile, idx: usize) {
+    fn render_quadrant(&mut self, ui: &Ui, dbc: &mut ClusterFile, idx: usize) {
         let q = &mut self.quadrants[idx];
         let is_focused = self.focused_quadrant == idx;
 
         // Header: click to focus, message info, clear/reset
-        if let Some(id) = q.selected_message_id {
+        if let Some(id) = q.selected_frame_key {
             let bus = q.selected_bus.unwrap_or(0);
             let header = format!("{}. 0x{:03X} [Bus {}]", idx + 1, id, bus);
             let header_color = if is_focused { [0.3, 0.6, 0.9, 1.0] } else { [0.6, 0.6, 0.6, 1.0] };
@@ -424,7 +446,7 @@ impl BitVisualizerWindow {
 
         ui.separator();
 
-        if q.selected_message_id.is_none() {
+        if q.selected_frame_key.is_none() {
             ui.text_colored([0.5, 0.5, 0.5, 1.0], "Select a message from the Messages list");
             return;
         }
@@ -434,13 +456,124 @@ impl BitVisualizerWindow {
         self.render_decoded_signals_quadrant(ui, dbc, idx);
     }
 
-    fn render_bit_grid_quadrant(&mut self, ui: &Ui, dbc: &DbcFile, idx: usize) {
+    fn payload_display_bytes(dbc: &ClusterFile, frame_key: u32, data_len: usize) -> usize {
+        dbc.get_message(frame_key)
+            .map(|m| (m.payload_length as usize).max(m.size() as usize))
+            .unwrap_or(DEFAULT_PAYLOAD_BYTES)
+            .max(data_len)
+            .min(MAX_PAYLOAD_BYTES)
+    }
+
+    fn render_bit_grid_quadrant(&mut self, ui: &Ui, dbc: &ClusterFile, idx: usize) {
+        if let Some(id) = self.quadrants[idx].selected_frame_key {
+            let data_len = self.quadrants[idx]
+                .current_data
+                .iter()
+                .rposition(|&b| b != 0)
+                .map(|i| i + 1)
+                .unwrap_or(DEFAULT_PAYLOAD_BYTES);
+            let display_bytes = Self::payload_display_bytes(dbc, id, data_len);
+            self.quadrants[idx].ensure_capacity(display_bytes);
+        }
+
         let signals = self.get_signal_info_quadrant(dbc, idx);
         let selection_bits = self.get_selection_bits_quadrant(idx);
         let mut bit_rects: Vec<(usize, [f32; 2], [f32; 2])> = Vec::new();
         let mut header_positions: Vec<[f32; 2]> = Vec::new();
+        let byte_count = self.quadrants[idx].display_bytes;
 
-        for byte_idx in 0..8 {
+        let scroll_height = (byte_count as f32 * 22.0).min(400.0);
+        if byte_count > 16 {
+            ui.child_window(format!("bitgrid##{}", idx))
+                .size([0.0, scroll_height])
+                .border(true)
+                .build(|| {
+                    self.render_bit_grid_rows(
+                        ui,
+                        idx,
+                        byte_count,
+                        &signals,
+                        &selection_bits,
+                        &mut bit_rects,
+                        &mut header_positions,
+                    );
+                });
+        } else {
+            self.render_bit_grid_rows(
+                ui,
+                idx,
+                byte_count,
+                &signals,
+                &selection_bits,
+                &mut bit_rects,
+                &mut header_positions,
+            );
+        }
+
+        self.finish_bit_grid_interaction(ui, idx, &bit_rects);
+    }
+
+    fn finish_bit_grid_interaction(
+        &mut self,
+        ui: &Ui,
+        idx: usize,
+        bit_rects: &[(usize, [f32; 2], [f32; 2])],
+    ) {
+        if self.quadrants[idx].is_dragging {
+            let mouse_pos = ui.io().mouse_pos;
+            for (abs_bit, min, max) in bit_rects {
+                if mouse_pos[0] >= min[0]
+                    && mouse_pos[0] <= max[0]
+                    && mouse_pos[1] >= min[1]
+                    && mouse_pos[1] <= max[1]
+                {
+                    self.quadrants[idx].selection_end = Some(*abs_bit);
+                    break;
+                }
+            }
+            if ui.is_mouse_released(imgui::MouseButton::Left) {
+                let has_selection = self.quadrants[idx].selection_start.is_some()
+                    && self.quadrants[idx].selection_end.is_some();
+                self.quadrants[idx].is_dragging = false;
+                if has_selection {
+                    self.open_create_dialog(idx);
+                }
+            }
+        }
+
+        let q = &self.quadrants[idx];
+        if let (Some(start), Some(end)) = (q.selection_start, q.selection_end) {
+            if !q.is_dragging {
+                let (min_disp, max_disp) = if start <= end { (start, end) } else { (end, start) };
+                let min_dbc = display_pos_to_dbc_bit(min_disp);
+                let max_dbc = display_pos_to_dbc_bit(max_disp);
+                let (min_bit, max_bit) = (min_dbc.min(max_dbc), min_dbc.max(max_dbc));
+                let bit_count = max_bit - min_bit + 1;
+                ui.text_colored(
+                    [1.0, 1.0, 0.0, 1.0],
+                    format!("Signal bits {}-{} ({} bits)", min_bit, max_bit, bit_count),
+                );
+                ui.same_line();
+                if ui.small_button(&format!("Clear##sel{}", idx)) {
+                    self.quadrants[idx].selection_start = None;
+                    self.quadrants[idx].selection_end = None;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_bit_grid_rows(
+        &mut self,
+        ui: &Ui,
+        idx: usize,
+        byte_count: usize,
+        signals: &[SignalInfo],
+        selection_bits: &[usize],
+        bit_rects: &mut Vec<(usize, [f32; 2], [f32; 2])>,
+        header_positions: &mut Vec<[f32; 2]>,
+    ) {
+        for byte_idx in 0..byte_count {
             let byte_val = self.quadrants[idx].current_data[byte_idx];
 
             ui.text(format!("B{}:", byte_idx));
@@ -496,7 +629,7 @@ impl BitVisualizerWindow {
                     let sig_name = signal_name.clone();
                     let dbc_bit = display_pos_to_dbc_bit(abs_bit_pos);
                     ui.tooltip(|| {
-                        ui.text(format!("DBC bit {} (byte {}, bit {})", dbc_bit, byte_idx, bit_idx));
+                        ui.text(format!("Signal bit {} (byte {}, bit {})", dbc_bit, byte_idx, bit_idx));
                         ui.text(format!("Value: {}", bit_val));
                         if let Some(ref name) = sig_name {
                             ui.separator();
@@ -525,45 +658,12 @@ impl BitVisualizerWindow {
             }
         }
 
-        if self.quadrants[idx].is_dragging {
-            let mouse_pos = ui.io().mouse_pos;
-            for (abs_bit, min, max) in &bit_rects {
-                if mouse_pos[0] >= min[0] && mouse_pos[0] <= max[0] && mouse_pos[1] >= min[1] && mouse_pos[1] <= max[1] {
-                    self.quadrants[idx].selection_end = Some(*abs_bit);
-                    break;
-                }
-            }
-            if ui.is_mouse_released(imgui::MouseButton::Left) {
-                let has_selection = self.quadrants[idx].selection_start.is_some() && self.quadrants[idx].selection_end.is_some();
-                self.quadrants[idx].is_dragging = false;
-                if has_selection {
-                    self.open_create_dialog(idx);
-                }
-            }
-        }
-
-        let q = &self.quadrants[idx];
-        if let (Some(start), Some(end)) = (q.selection_start, q.selection_end) {
-            if !q.is_dragging {
-                let (min_disp, max_disp) = if start <= end { (start, end) } else { (end, start) };
-                let min_dbc = display_pos_to_dbc_bit(min_disp);
-                let max_dbc = display_pos_to_dbc_bit(max_disp);
-                let (min_bit, max_bit) = (min_dbc.min(max_dbc), min_dbc.max(max_dbc));
-                let bit_count = max_bit - min_bit + 1;
-                ui.text_colored([1.0, 1.0, 0.0, 1.0], format!("DBC bits {}-{} ({} bits)", min_bit, max_bit, bit_count));
-                ui.same_line();
-                if ui.small_button(&format!("Clear##sel{}", idx)) {
-                    self.quadrants[idx].selection_start = None;
-                    self.quadrants[idx].selection_end = None;
-                }
-            }
-        }
     }
 
     fn get_bit_activity_quadrant(&self, idx: usize, bit_pos: usize) -> f32 {
         let q = &self.quadrants[idx];
         if q.max_flip_count == 0 { return 0.0; }
-        let count = q.bit_flip_counts[bit_pos];
+        let count = q.bit_flip_counts.get(bit_pos).copied().unwrap_or(0);
         if count == 0 { 0.0 } else { (count as f32 / q.max_flip_count as f32).sqrt() }
     }
 
@@ -588,7 +688,7 @@ impl BitVisualizerWindow {
         self.create_quadrant = Some(quadrant);
     }
 
-    fn open_edit_dialog(&mut self, quadrant: usize, signal_idx: usize, signal: &DbcSignal, dbc: &DbcFile) {
+    fn open_edit_dialog(&mut self, quadrant: usize, signal_idx: usize, signal: &ClusterSignal, dbc: &ClusterFile) {
         self.edit_quadrant = Some(quadrant);
         self.editing_signal_idx = Some(signal_idx);
         self.editing_signal_name = signal.name.clone();
@@ -608,7 +708,7 @@ impl BitVisualizerWindow {
         self.show_edit_dialog = true;
     }
 
-    fn render_create_dialog(&mut self, ui: &Ui, dbc: &mut DbcFile) {
+    fn render_create_dialog(&mut self, ui: &Ui, dbc: &mut ClusterFile) {
         if !self.show_create_dialog { return; }
         let quadrant = match self.create_quadrant {
             Some(q) => q,
@@ -621,7 +721,7 @@ impl BitVisualizerWindow {
             let max_dbc = display_pos_to_dbc_bit(max_disp);
             let start = min_dbc.min(max_dbc);
             let end = min_dbc.max(max_dbc);
-            (start as u8, (end - start + 1) as u8)
+            (start as u16, (end - start + 1) as u16)
         } else {
             (0, 1)
         };
@@ -696,26 +796,27 @@ impl BitVisualizerWindow {
             self.show_create_dialog = false;
             self.create_quadrant = None;
         } else if should_create {
-            if let Some(msg_id) = self.quadrants[quadrant].selected_message_id {
+            if let Some(msg_id) = self.quadrants[quadrant].selected_frame_key {
                 if let Ok(factor_val) = self.new_signal_factor.parse::<f64>() {
                     if let Ok(offset_val) = self.new_signal_offset.parse::<f64>() {
-                        let signal = DbcSignal {
+                        let signal = ClusterSignal {
                             name: self.new_signal_name.clone(),
                             start_bit,
                             bit_length,
                             byte_order: if self.new_signal_is_little_endian { ByteOrder::Intel } else { ByteOrder::Motorola },
                             value_type: if self.new_signal_is_signed { ValueType::Signed } else { ValueType::Unsigned },
+                            signed: self.new_signal_is_signed,
                             factor: factor_val,
                             offset: offset_val,
                             minimum: None,
                             maximum: None,
                             unit: if self.new_signal_unit.is_empty() { None } else { Some(self.new_signal_unit.clone()) },
-                            multiplexor: None,
+                            multiplexor: false,
                         };
 
                         if dbc.get_message(msg_id).is_none() {
                             let msg_name = format!("MSG_{:03X}", msg_id);
-                            dbc.add_message(DbcMessage::new(msg_id, &msg_name, 8));
+                            dbc.add_message(ClusterFrame::new(msg_id, &msg_name, 8));
                         }
 
                         if let Some(msg) = dbc.get_message_mut(msg_id) {
@@ -739,7 +840,7 @@ impl BitVisualizerWindow {
         self.show_create_dialog = dialog_open && !should_cancel && !should_create;
     }
 
-    fn render_edit_dialog(&mut self, ui: &Ui, dbc: &mut DbcFile) {
+    fn render_edit_dialog(&mut self, ui: &Ui, dbc: &mut ClusterFile) {
         if !self.show_edit_dialog { return; }
 
         let mut dialog_open = self.show_edit_dialog;
@@ -773,13 +874,13 @@ impl BitVisualizerWindow {
                 ui.text("Start bit:"); ui.same_line();
                 let mut start_str = start_bit.to_string();
                 ui.input_text("##startbit", &mut start_str).build();
-                if let Ok(v) = start_str.parse::<u8>() {
-                    start_bit = v.min(63);
+                if let Ok(v) = start_str.parse::<u16>() {
+                    start_bit = v.min(2031);
                 }
                 ui.text("Bit length:"); ui.same_line();
                 let mut len_str = bit_length.to_string();
                 ui.input_text("##bitlen", &mut len_str).build();
-                if let Ok(v) = len_str.parse::<u8>() {
+                if let Ok(v) = len_str.parse::<u16>() {
                     bit_length = v.max(1).min(64);
                 }
 
@@ -859,7 +960,7 @@ impl BitVisualizerWindow {
             self.editing_signal_idx = None;
         } else if should_delete {
             if let Some(quadrant) = self.edit_quadrant {
-                if let Some(msg_id) = self.quadrants[quadrant].selected_message_id {
+                if let Some(msg_id) = self.quadrants[quadrant].selected_frame_key {
                     if let Some(idx) = self.editing_signal_idx {
                         if let Some(msg) = dbc.get_message_mut(msg_id) {
                             if idx < msg.signals.len() {
@@ -874,7 +975,7 @@ impl BitVisualizerWindow {
             self.editing_signal_idx = None;
         } else if should_save {
             if let Some(quadrant) = self.edit_quadrant {
-                if let Some(msg_id) = self.quadrants[quadrant].selected_message_id {
+                if let Some(msg_id) = self.quadrants[quadrant].selected_frame_key {
                     if let Some(idx) = self.editing_signal_idx {
                         if let Ok(factor_val) = self.edit_factor.parse::<f64>() {
                             if let Ok(offset_val) = self.edit_offset.parse::<f64>() {
@@ -915,10 +1016,10 @@ impl BitVisualizerWindow {
         self.show_edit_dialog = dialog_open && !should_cancel && !should_save && !should_delete;
     }
 
-    fn get_signal_info_quadrant(&self, dbc: &DbcFile, idx: usize) -> Vec<SignalInfo> {
+    fn get_signal_info_quadrant(&self, dbc: &ClusterFile, idx: usize) -> Vec<SignalInfo> {
         let mut result = Vec::new();
         let q = &self.quadrants[idx];
-        if let Some(id) = q.selected_message_id {
+        if let Some(id) = q.selected_frame_key {
             if let Some(bus) = q.selected_bus {
                 if let Some(msg_def) = dbc.get_message(id) {
                     for (i, signal) in msg_def.signals.iter().enumerate() {
@@ -954,13 +1055,13 @@ impl BitVisualizerWindow {
         ([0.15, 0.15, 0.15, 1.0], None, false, false)
     }
 
-    fn render_decoded_signals_quadrant(&mut self, ui: &Ui, dbc: &mut DbcFile, idx: usize) {
+    fn render_decoded_signals_quadrant(&mut self, ui: &Ui, dbc: &mut ClusterFile, idx: usize) {
         let (id, bus, current_data) = {
             let q = &self.quadrants[idx];
             (
-                q.selected_message_id,
+                q.selected_frame_key,
                 q.selected_bus.unwrap_or(0),
-                q.current_data,
+                q.current_data.clone(),
             )
         };
         ui.text("Signals:");
@@ -974,7 +1075,7 @@ impl BitVisualizerWindow {
                 }
 
                 // Collect signal data first to avoid borrow issues
-                let signal_data: Vec<(String, u8, u8, ByteOrder, ValueType, f64, f64, Option<String>)> =
+                let signal_data: Vec<(String, u16, u16, ByteOrder, ValueType, f64, f64, Option<String>)> =
                     msg_def.signals.iter()
                         .map(|s| (
                             s.name.clone(),
@@ -1014,18 +1115,19 @@ impl BitVisualizerWindow {
                     // Signal name - muted color to distinguish from values
                     let _name_color = ui.push_style_color(StyleColor::Text, [0.7, 0.7, 0.75, 1.0]);
                     let is_selected = self.edit_quadrant == Some(idx) && self.editing_signal_idx == Some(i);
-                    let signal = DbcSignal {
+                    let signal = ClusterSignal {
                         name: name.clone(),
                         start_bit: *start_bit,
                         bit_length: *bit_length,
                         byte_order: *byte_order,
                         value_type: *value_type,
+                        signed: *value_type == ValueType::Signed,
                         factor: *factor,
                         offset: *offset,
                         unit: unit.clone(),
                         minimum: None,
                         maximum: None,
-                        multiplexor: None,
+                        multiplexor: false,
                     };
                     if ui.selectable_config(&format!("{}##q{}s{}", name, idx, i)).selected(is_selected).build() {
                         self.open_edit_dialog(idx, i, &signal, dbc);
@@ -1045,7 +1147,6 @@ impl BitVisualizerWindow {
                         &current_data,
                         *start_bit,
                         *bit_length,
-                        *byte_order
                     ) {
                         let raw_value_i64 = if *value_type == ValueType::Signed {
                             sign_extend(raw_value, *bit_length)
@@ -1123,7 +1224,7 @@ impl BitVisualizerWindow {
 
                 ui.columns(1, "", false);
             } else {
-                ui.text_colored([0.6, 0.6, 0.6, 1.0], "  Not in DBC");
+                ui.text_colored([0.6, 0.6, 0.6, 1.0], "  Not in cluster");
             }
         } else {
             ui.text_colored([0.6, 0.6, 0.6, 1.0], "  No message");
@@ -1141,7 +1242,7 @@ impl BitVisualizerWindow {
     }
 }
 
-fn sign_extend(value: u64, bit_length: u8) -> i64 {
+fn sign_extend(value: u64, bit_length: u16) -> i64 {
     if bit_length >= 64 { return value as i64; }
     let sign_bit = 1u64 << (bit_length - 1);
     if value & sign_bit != 0 {
@@ -1160,8 +1261,8 @@ impl Default for BitVisualizerWindow {
 
 struct SignalInfo {
     name: String,
-    start_bit: u8,
-    bit_length: u8,
+    start_bit: u16,
+    bit_length: u16,
     byte_order: ByteOrder,
     color_idx: usize,
     bus_id: u8,

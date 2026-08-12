@@ -1,15 +1,15 @@
-use crate::core::CanMessage;
+﻿use crate::core::FrMessage;
 use crate::playback::{PlaybackConfig, PlaybackState};
 use chrono::{DateTime, Utc, Duration};
 use std::time::{Duration as StdDuration, Instant};
 
 /// Messages whose timestamps fall in `[center - before, center + after]` (same bounds as [`PlaybackEngine::get_window`]).
 pub fn messages_in_time_window(
-    messages: &[CanMessage],
+    messages: &[FrMessage],
     center: DateTime<Utc>,
     before: Duration,
     after: Duration,
-) -> &[CanMessage] {
+) -> &[FrMessage] {
     if messages.is_empty() {
         return &[];
     }
@@ -26,7 +26,7 @@ pub fn messages_in_time_window(
 
 /// Playback engine for CAN data
 pub struct PlaybackEngine {
-    messages: Vec<CanMessage>,
+    messages: Vec<FrMessage>,
     config: PlaybackConfig,
     state: PlaybackState,
     current_position: usize,
@@ -35,7 +35,7 @@ pub struct PlaybackEngine {
 }
 
 impl PlaybackEngine {
-    pub fn new(messages: Vec<CanMessage>) -> Self {
+    pub fn new(messages: Vec<FrMessage>) -> Self {
         Self {
             messages,
             config: PlaybackConfig {
@@ -63,7 +63,7 @@ impl PlaybackEngine {
     }
 
     /// Append messages (for streaming load). Messages must be in timestamp order.
-    pub fn append_messages(&mut self, msgs: &[CanMessage]) {
+    pub fn append_messages(&mut self, msgs: &[FrMessage]) {
         self.messages.extend_from_slice(msgs);
     }
 
@@ -311,13 +311,13 @@ impl PlaybackEngine {
 
     /// Get a sample of messages from the start of the log for discovery (e.g. finding sensor IDs).
     /// Returns the first `max_messages` messages, or all if fewer.
-    pub fn get_discovery_sample(&self, max_messages: usize) -> &[CanMessage] {
+    pub fn get_discovery_sample(&self, max_messages: usize) -> &[FrMessage] {
         let end = max_messages.min(self.messages.len());
         &self.messages[..end]
     }
 
     /// Get messages visible in the current time window
-    pub fn get_window(&self, before: Duration, after: Duration) -> &[CanMessage] {
+    pub fn get_window(&self, before: Duration, after: Duration) -> &[FrMessage] {
         if let Some(current) = self.current_time() {
             messages_in_time_window(&self.messages, current, before, after)
         } else {

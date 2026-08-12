@@ -1,6 +1,6 @@
 //! Timeline widget module with multiple visual variants
 //!
-//! This module provides timeline scrubber widgets for navigating through CAN log data.
+//! This module provides timeline scrubber widgets for navigating through FlexRay log data.
 //! Multiple visual styles are available to suit different workflows.
 
 mod classic;
